@@ -89,6 +89,8 @@ def govern(
         raise ValueError("target_percent must be in (0, 100]")
     if period <= 0 or tick <= 0:
         raise ValueError("period and tick must be positive")
+    if tick > period:
+        raise ValueError("tick must not exceed period")
     quota = period * ncpu * target_percent / 100.0
     while is_alive():
         start = clock()

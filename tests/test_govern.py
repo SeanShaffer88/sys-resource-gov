@@ -104,3 +104,5 @@ def test_govern_rejects_bad_timing():
         run_world(world, target_percent=50.0, ncpu=4, period=0.0)
     with pytest.raises(ValueError):
         run_world(world, target_percent=50.0, ncpu=4, tick=-0.1)
+    with pytest.raises(ValueError, match="tick must not exceed period"):
+        run_world(world, target_percent=50.0, ncpu=4, period=0.2, tick=0.3)

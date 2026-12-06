@@ -2,6 +2,7 @@ from __future__ import annotations
 
 _SUFFIXES = {
     "": 1,
+    "B": 1,
     "K": 1024,
     "KB": 1024,
     "M": 1024**2,

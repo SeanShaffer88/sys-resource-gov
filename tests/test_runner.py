@@ -23,6 +23,11 @@ def test_run_governed_rejects_empty_command():
         run_governed([])
 
 
+def test_run_governed_signal_killed_child_maps_to_128_plus_signum():
+    assert run_governed(["/bin/sh", "-c", "kill -TERM $$"]) == 143
+    assert run_governed(["/bin/sh", "-c", "kill -KILL $$"]) == 137
+
+
 def test_cpu_limit_slows_busy_loop():
     # fixed amount of CPU-bound work, not wall-clock-bound
     burner = "x = 0\nfor i in range(4 * 10**6):\n    x += i\n"
@@ -60,7 +65,7 @@ def test_memory_limit_allows_small_child():
 
 
 def test_watch_pid_returns_after_process_exits():
-    proc = subprocess.Popen(["/bin/sleep", "0.3"])
+    proc = subprocess.Popen(["/bin/sleep", "0.3"], start_new_session=True)
     try:
         assert watch_pid(proc.pid, cpu_percent=50.0) == 0
     finally:
@@ -71,6 +76,11 @@ def test_watch_pid_returns_after_process_exits():
 def test_watch_pid_rejects_missing_process():
     with pytest.raises(ValueError):
         watch_pid(2**22 + 12345)
+
+
+def test_watch_pid_rejects_current_process_group():
+    with pytest.raises(ValueError, match="current process group"):
+        watch_pid(os.getpid(), cpu_percent=50.0)
 
 
 def test_sample_group_cpu_seconds_reads_procfs():

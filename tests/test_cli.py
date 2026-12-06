@@ -42,9 +42,39 @@ def test_run_rejects_bad_cpu():
     assert excinfo.value.code == 2
 
 
+def test_run_rejects_tick_greater_than_period():
+    with pytest.raises(SystemExit) as excinfo:
+        main(["run", "--period", "0.2", "--tick", "0.3", "--", "/bin/true"])
+    assert excinfo.value.code == 2
+
+
+def test_watch_rejects_tick_greater_than_period():
+    with pytest.raises(SystemExit) as excinfo:
+        main(["watch", "--pid", "1", "--period", "0.2", "--tick", "0.3"])
+    assert excinfo.value.code == 2
+
+
 def test_run_with_mem_limit(capsys):
     hog = "bytearray(256 * 1024 * 1024)"
     assert main(["run", "--mem", "64M", "--", sys.executable, "-c", hog]) != 0
+
+
+def test_run_missing_command_returns_127(capsys):
+    assert main(["run", "--", "/nonexistent-sysgov-cmd-xyz"]) == 127
+    assert "sysgov:" in capsys.readouterr().err
+
+
+def test_run_permission_denied_returns_126(tmp_path, capsys):
+    script = tmp_path / "not-executable.sh"
+    script.write_text("#!/bin/sh\necho hi\n")
+    script.chmod(0o644)
+    assert main(["run", "--", str(script)]) == 126
+    assert "sysgov:" in capsys.readouterr().err
+
+
+def test_run_signal_killed_child_returns_128_plus_signum():
+    # SIGTERM is 15 -> shell convention 143
+    assert main(["run", "--", "/bin/sh", "-c", "kill -TERM $$"]) == 143
 
 
 def test_watch_missing_pid(capsys):
