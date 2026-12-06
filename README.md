@@ -36,7 +36,9 @@ sysgov run --cpu 25 -- pytest -x
 ```
 
 Throttle a process that is already running (CPU only — memory limits cannot be
-applied retroactively, use `run` for that):
+applied retroactively, use `run` for that). `watch` pauses and resumes the
+entire process group containing the PID; avoid targeting your own process group
+or an interactive shell, since the whole group may freeze:
 
 ```sh
 sysgov watch --pid 4123 --cpu 30

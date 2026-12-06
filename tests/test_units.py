@@ -7,6 +7,7 @@ from sysgov.units import format_bytes, parse_percent, parse_size
     "text,expected",
     [
         ("512", 512),
+        ("1B", 1),
         ("1K", 1024),
         ("512k", 512 * 1024),
         ("2M", 2 * 1024**2),

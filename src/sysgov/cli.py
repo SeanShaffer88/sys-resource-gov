@@ -68,9 +68,9 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument(
         "--cpu",
         type=_percent,
-        default=100.0,
+        default=None,
         metavar="PCT",
-        help="max CPU as a percentage of total machine capacity (0-100)",
+        help="max CPU as a percentage of total machine capacity (0-100); defaults to 100 (no throttling)",
     )
     watch.add_argument("--period", type=_positive_float, default=0.2, help="control period in seconds")
     watch.add_argument("--tick", type=_positive_float, default=0.05, help="sampling tick in seconds")
@@ -84,22 +84,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "run":
+        if args.tick > args.period:
+            parser.error("--tick must not exceed --period")
         cmd = list(args.cmd)
         if cmd and cmd[0] == "--":
             cmd = cmd[1:]
         if not cmd:
             parser.error("run requires a command, e.g. sysgov run --cpu 40 -- make test")
-        return run_governed(
-            cmd,
-            cpu_percent=args.cpu,
-            mem_bytes=args.mem,
-            period=args.period,
-            tick=args.tick,
-        )
+        try:
+            return run_governed(
+                cmd,
+                cpu_percent=args.cpu,
+                mem_bytes=args.mem,
+                period=args.period,
+                tick=args.tick,
+            )
+        except FileNotFoundError as exc:
+            print(f"sysgov: {exc}", file=sys.stderr)
+            return 127
+        except PermissionError as exc:
+            print(f"sysgov: {exc}", file=sys.stderr)
+            return 126
+        except OSError as exc:
+            print(f"sysgov: {exc}", file=sys.stderr)
+            return 126
 
     if args.command == "watch":
+        if args.tick > args.period:
+            parser.error("--tick must not exceed --period")
         try:
-            return watch_pid(args.pid, cpu_percent=args.cpu, period=args.period, tick=args.tick)
+            return watch_pid(args.pid, cpu_percent=args.cpu if args.cpu is not None else 100.0, period=args.period, tick=args.tick)
         except ValueError as exc:
             print(f"sysgov: {exc}", file=sys.stderr)
             return 2

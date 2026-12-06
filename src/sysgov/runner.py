@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import signal
+import sys
 import subprocess
 import threading
 import time
@@ -14,8 +15,10 @@ from .memory import memory_limit_preexec
 def _killpg(pgid: int, sig: int) -> None:
     try:
         os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         pass
+    except PermissionError as exc:
+        print(f"sysgov: warning: cannot signal process group {pgid}: {exc}", file=sys.stderr)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -44,8 +47,21 @@ def _govern_group(
     is_alive: Callable[[], bool],
     stop_evt: threading.Event,
 ) -> None:
+    warned = False
+
     def sample() -> float:
-        return sample_group_cpu_seconds(pgid) or 0.0
+        nonlocal warned
+        value = sample_group_cpu_seconds(pgid)
+        if value is None:
+            if not warned:
+                print(
+                    f"sysgov: warning: CPU sampling unavailable for process group {pgid}; throttling is disabled",
+                    file=sys.stderr,
+                )
+                warned = True
+            stop_evt.set()
+            return 0.0
+        return value
 
     govern(
         target_percent,
@@ -99,7 +115,7 @@ def run_governed(
         except (ValueError, OSError):
             pass
     try:
-        return proc.wait()
+        rc = proc.wait()
     finally:
         stop_evt.set()
         if gov_thread is not None:
@@ -109,6 +125,9 @@ def run_governed(
                 signal.signal(sig, handler)
             except (ValueError, OSError):
                 pass
+    # Popen returns -signum when the child was killed by a signal; map to
+    # the shell convention 128 + signum so scripts see 143 for SIGTERM etc.
+    return rc if rc >= 0 else 128 + (-rc)
 
 
 def watch_pid(
@@ -126,6 +145,8 @@ def watch_pid(
         pgid = os.getpgid(pid)
     except ProcessLookupError:
         raise ValueError(f"no such process: {pid}") from None
+    if pgid == os.getpgrp():
+        raise ValueError("refusing to throttle the current process group")
 
     def is_alive() -> bool:
         return _pid_alive(pid)
