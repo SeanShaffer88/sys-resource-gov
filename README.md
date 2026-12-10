@@ -3,6 +3,10 @@
 **System Resource Governor** — throttles CPU usage and memory allocation during
 local builds or heavy testing runs to keep background system performance smooth.
 
+**On this page:** [Start here](#start-here) · [Guide](#help-and-reference)
+
+## Start here
+
 `sysgov` wraps a command (or an already-running process) and enforces two kinds
 of limits while it runs:
 
@@ -20,6 +24,11 @@ pip install .
 ```
 
 Requires Python 3.9+. Works on Linux (via `/proc`) and macOS (via `ps`).
+
+## Help and reference
+
+<details>
+<summary>Usage and troubleshooting</summary>
 
 ## Usage
 
@@ -74,6 +83,15 @@ sysgov info
 - `--mem` is applied with `resource.setrlimit(RLIMIT_AS)` in the child before
   `exec`, so the cap is inherited by the whole build tree.
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+</details>
+
+<details>
+<summary>Build, tests and automation</summary>
+
 ## Development
 
 ```sh
@@ -81,6 +99,4 @@ pip install -e .
 python -m pytest
 ```
 
-## License
-
-MIT — see [LICENSE](LICENSE).
+</details>
