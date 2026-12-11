@@ -2,10 +2,16 @@
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
+
+# Portable command paths: true/false live in /usr/bin on macOS and in
+# /bin or /usr/bin on Linux, so resolve them instead of hard-coding.
+TRUE = shutil.which("true") or "/usr/bin/true"
+SLEEP = shutil.which("sleep") or "/bin/sleep"
 
 import pytest
 
@@ -32,10 +38,10 @@ def test_parse_percent_rejects_non_finite(text):
 
 
 @pytest.mark.parametrize("argv", [
-    ["run", "--period", "inf", "--", "/bin/true"],
-    ["run", "--tick", "nan", "--", "/bin/true"],
-    ["run", "--cpu", "nan", "--", "/bin/true"],
-    ["run", "--mem", "inf", "--", "/bin/true"],
+    ["run", "--period", "inf", "--", TRUE],
+    ["run", "--tick", "nan", "--", TRUE],
+    ["run", "--cpu", "nan", "--", TRUE],
+    ["run", "--mem", "inf", "--", TRUE],
     ["watch", "--pid", "0"],
     ["watch", "--pid", "-3"],
 ])
@@ -118,7 +124,7 @@ def test_unsupported_platform_error_is_actionable():
 
 def test_cli_unsupported_platform_has_no_traceback(monkeypatch, capsys):
     monkeypatch.setattr(cli, "ensure_supported", lambda: (_ for _ in ()).throw(cli.UnsupportedPlatformError("unsupported platform: 'win32'. sysgov supports Linux and macOS only.")))
-    assert cli.main(["run", "--", "/bin/true"]) == 2
+    assert cli.main(["run", "--", TRUE]) == 2
     err = capsys.readouterr().err
     assert "Traceback" not in err
     assert "Linux and macOS" in err
@@ -128,7 +134,14 @@ def test_capabilities_describe_real_limit_kinds():
     caps = capabilities()
     assert caps["cpu"]["kind"] == "average_throttle"
     assert caps["cpu"]["hard_cap"] is False
-    assert caps["memory"]["kind"] == "per_process_virtual_address_space"
+    # The memory kind is platform truth: address space on Linux, data
+    # segment on macOS. Both are per-process, never RAM, never shared.
+    if sys.platform == "darwin":
+        assert caps["memory"]["kind"] == "per_process_data_segment"
+        assert caps["memory"]["resource"] == "RLIMIT_DATA"
+    else:
+        assert caps["memory"]["kind"] == "per_process_virtual_address_space"
+        assert caps["memory"]["resource"] == "RLIMIT_AS"
     assert caps["memory"]["physical_ram"] is False
     assert caps["memory"]["combined_child_budget"] is False
 
@@ -152,7 +165,8 @@ def test_run_json_keeps_child_output_off_stdout(capfd):
     assert data["exit_code"] == 0
     assert data["cpu"]["kind"] == "average_throttle"
     assert data["cpu"]["hard_cap"] is False
-    assert data["memory"]["kind"] == "per_process_virtual_address_space"
+    assert data["memory"]["kind"] == capabilities()["memory"]["kind"]
+    assert data["memory"]["resource"] == capabilities()["memory"]["resource"]
     assert "child-marker" in captured.err
 
 
@@ -175,7 +189,7 @@ def test_info_human_states_limit_kinds(capsys):
 # --- process identity -------------------------------------------------------
 
 def test_process_identity_token_is_stable_for_live_process():
-    proc = subprocess.Popen(["/bin/sleep", "5"], start_new_session=True)
+    proc = subprocess.Popen([SLEEP, "5"], start_new_session=True)
     try:
         pgid1, tok1 = process_identity(proc.pid)
         pgid2, tok2 = process_identity(proc.pid)
@@ -263,9 +277,72 @@ def test_watch_interrupt_leaves_no_suspended_process():
 
 
 def test_watch_returns_and_group_is_resumed():
-    proc = subprocess.Popen(["/bin/sleep", "0.4"], start_new_session=True)
+    proc = subprocess.Popen([SLEEP, "0.4"], start_new_session=True)
     try:
         assert watch_pid(proc.pid, cpu_percent=50.0) == 0
     finally:
         proc.wait()
     assert proc.returncode == 0
+
+
+# --- macOS paths: ps sampler and Darwin memory limits ---------------------
+
+import sysgov.cpu as cpu_mod
+from sysgov.cpu import parse_ps_cpu_time
+from sysgov.memory import check_memory_limit, memory_limit_resources
+from sysgov.platform import memory_capability
+
+
+@pytest.mark.parametrize("text,seconds", [
+    ("0:01.23", 1.23),
+    ("0:00.00", 0.0),
+    ("12:34", 754.0),
+    ("2:03:04", 7384.0),
+    ("1-02:03:04.5", 93784.5),
+    ("45", 45.0),
+    (" 0:02.5 ", 2.5),
+])
+def test_parse_ps_cpu_time_formats(text, seconds):
+    assert parse_ps_cpu_time(text) == pytest.approx(seconds)
+
+
+@pytest.mark.parametrize("text", ["", "abc", "1:2:3:4", "1-2-3"])
+def test_parse_ps_cpu_time_rejects_bad_text(text):
+    with pytest.raises(ValueError):
+        parse_ps_cpu_time(text)
+
+
+def test_sample_ps_sums_only_the_target_group(monkeypatch):
+    canned = "  100 0:01.50\n  200 0:02.25\n  100 1:00:00\n  300 0:00.10\n"
+
+    class Result:
+        stdout = canned
+
+    monkeypatch.setattr(cpu_mod.subprocess, "run", lambda *a, **k: Result())
+    assert cpu_mod._sample_ps(100) == pytest.approx(3601.5)
+    assert cpu_mod._sample_ps(999) == 0.0
+
+
+def test_memory_platform_selection():
+    darwin = memory_limit_resources("darwin")
+    assert darwin[0][1] is True  # the first Darwin limit is required
+    linux = memory_limit_resources("linux")
+    assert len(linux) == 1 and linux[0][1] is True
+    assert memory_capability("darwin")["kind"] == "per_process_data_segment"
+    assert memory_capability("darwin")["resource"] == "RLIMIT_DATA"
+    assert memory_capability("linux")["kind"] == "per_process_virtual_address_space"
+    assert memory_capability("linux")["resource"] == "RLIMIT_AS"
+
+
+def test_check_memory_limit_accepts_a_workable_cap():
+    assert check_memory_limit(512 * 1024**2) is None
+
+
+def test_check_memory_limit_reports_an_unworkable_cap():
+    # A 1 MiB cap cannot start even a trivial probe process. The check
+    # must say so in words, and the run must fail before launch.
+    problem = check_memory_limit(1024**2)
+    assert problem is not None
+    assert "could not be applied" in problem
+    with pytest.raises(GovernorError, match="could not be applied"):
+        run_governed([sys.executable, "-c", "pass"], mem_bytes=1024**2)

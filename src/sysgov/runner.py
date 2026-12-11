@@ -10,7 +10,7 @@ import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from .cpu import cpu_count, govern, sample_group_cpu_seconds
-from .memory import memory_limit_preexec
+from .memory import check_memory_limit, memory_limit_preexec
 from .platform import ensure_supported
 
 
@@ -219,6 +219,14 @@ def run_governed(
     if not command:
         raise ValueError("command must not be empty")
     validate_limits(cpu_percent, mem_bytes, period, tick)
+    if mem_bytes is not None:
+        # A limit that the platform rejects must fail here, with a
+        # clear error, before the workload starts. A failure inside
+        # preexec_fn alone would surface only as a vague subprocess
+        # message, and the workload must never run unlimited instead.
+        problem = check_memory_limit(mem_bytes)
+        if problem is not None:
+            raise GovernorError(problem)
     preexec = memory_limit_preexec(mem_bytes) if mem_bytes is not None else None
     proc = subprocess.Popen(
         list(command),

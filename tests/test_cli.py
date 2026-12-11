@@ -1,8 +1,14 @@
+import shutil
 import sys
 
 import pytest
 
 from sysgov.cli import main
+
+# Portable command paths: true/false live in /usr/bin on macOS and in
+# /bin or /usr/bin on Linux, so resolve them instead of hard-coding.
+TRUE = shutil.which("true") or "/usr/bin/true"
+SH = shutil.which("sh") or "/bin/sh"
 
 
 def test_info(capsys):
@@ -13,15 +19,15 @@ def test_info(capsys):
 
 
 def test_run_true():
-    assert main(["run", "--cpu", "100", "--", "/bin/true"]) == 0
+    assert main(["run", "--cpu", "100", "--", TRUE]) == 0
 
 
 def test_run_without_double_dash():
-    assert main(["run", "/bin/true"]) == 0
+    assert main(["run", TRUE]) == 0
 
 
 def test_run_exit_code_propagates():
-    assert main(["run", "--", "/bin/sh", "-c", "exit 7"]) == 7
+    assert main(["run", "--", SH, "-c", "exit 7"]) == 7
 
 
 def test_run_requires_command():
@@ -32,19 +38,19 @@ def test_run_requires_command():
 
 def test_run_rejects_bad_mem():
     with pytest.raises(SystemExit) as excinfo:
-        main(["run", "--mem", "banana", "--", "/bin/true"])
+        main(["run", "--mem", "banana", "--", TRUE])
     assert excinfo.value.code == 2
 
 
 def test_run_rejects_bad_cpu():
     with pytest.raises(SystemExit) as excinfo:
-        main(["run", "--cpu", "0", "--", "/bin/true"])
+        main(["run", "--cpu", "0", "--", TRUE])
     assert excinfo.value.code == 2
 
 
 def test_run_rejects_tick_greater_than_period():
     with pytest.raises(SystemExit) as excinfo:
-        main(["run", "--period", "0.2", "--tick", "0.3", "--", "/bin/true"])
+        main(["run", "--period", "0.2", "--tick", "0.3", "--", TRUE])
     assert excinfo.value.code == 2
 
 
@@ -74,7 +80,7 @@ def test_run_permission_denied_returns_126(tmp_path, capsys):
 
 def test_run_signal_killed_child_returns_128_plus_signum():
     # SIGTERM is 15 -> shell convention 143
-    assert main(["run", "--", "/bin/sh", "-c", "kill -TERM $$"]) == 143
+    assert main(["run", "--", SH, "-c", "kill -TERM $$"]) == 143
 
 
 def test_watch_missing_pid(capsys):

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -8,14 +9,21 @@ import pytest
 from sysgov.cpu import cpu_count, sample_group_cpu_seconds
 from sysgov.runner import run_governed, watch_pid
 
+# Portable command paths: true/false live in /usr/bin on macOS and in
+# /bin or /usr/bin on Linux, so resolve them instead of hard-coding.
+TRUE = shutil.which("true") or "/usr/bin/true"
+FALSE = shutil.which("false") or "/usr/bin/false"
+SH = shutil.which("sh") or "/bin/sh"
+SLEEP = shutil.which("sleep") or "/bin/sleep"
+
 
 def test_run_governed_exit_code_zero():
-    assert run_governed(["/bin/true"]) == 0
+    assert run_governed([TRUE]) == 0
 
 
 def test_run_governed_exit_code_propagates():
-    assert run_governed(["/bin/false"]) == 1
-    assert run_governed(["/bin/sh", "-c", "exit 42"]) == 42
+    assert run_governed([FALSE]) == 1
+    assert run_governed([SH, "-c", "exit 42"]) == 42
 
 
 def test_run_governed_rejects_empty_command():
@@ -24,8 +32,8 @@ def test_run_governed_rejects_empty_command():
 
 
 def test_run_governed_signal_killed_child_maps_to_128_plus_signum():
-    assert run_governed(["/bin/sh", "-c", "kill -TERM $$"]) == 143
-    assert run_governed(["/bin/sh", "-c", "kill -KILL $$"]) == 137
+    assert run_governed([SH, "-c", "kill -TERM $$"]) == 143
+    assert run_governed([SH, "-c", "kill -KILL $$"]) == 137
 
 
 def test_cpu_limit_slows_busy_loop():
@@ -65,7 +73,7 @@ def test_memory_limit_allows_small_child():
 
 
 def test_watch_pid_returns_after_process_exits():
-    proc = subprocess.Popen(["/bin/sleep", "0.3"], start_new_session=True)
+    proc = subprocess.Popen([SLEEP, "0.3"], start_new_session=True)
     try:
         assert watch_pid(proc.pid, cpu_percent=50.0) == 0
     finally:
@@ -83,8 +91,11 @@ def test_watch_pid_rejects_current_process_group():
         watch_pid(os.getpid(), cpu_percent=50.0)
 
 
-def test_sample_group_cpu_seconds_reads_procfs():
-    proc = subprocess.Popen(["/bin/sleep", "5"], start_new_session=True)
+def test_sample_group_cpu_seconds_returns_a_value():
+    # Linux reads /proc. macOS has no /proc, so the sampler there reads
+    # ps output. Both paths must return a real value, never None, for a
+    # live process group.
+    proc = subprocess.Popen([SLEEP, "5"], start_new_session=True)
     try:
         before = sample_group_cpu_seconds(proc.pid)
         assert before is not None

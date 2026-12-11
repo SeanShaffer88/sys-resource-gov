@@ -15,9 +15,31 @@ Technical notes for this change set. The user-facing changelog is
   - CPU: duty-cycle average via SIGSTOP/SIGCONT in `sysgov/cpu.py:govern`.
     Quota per period is `period * ncpu * percent / 100` CPU seconds.
     Overshoot inside one period is bounded by roughly one tick of burn.
-  - Memory: `RLIMIT_AS`, set in a preexec function in
+  - Memory: set in a preexec function in
     `sysgov/memory.py:memory_limit_preexec`. The limit is per-process and
     inherited at fork. It is not resident-set size and not a group budget.
+    The rlimit depends on the platform
+    (`sysgov/memory.py:memory_limit_resources`): Linux uses `RLIMIT_AS`
+    (virtual address space). Darwin uses `RLIMIT_DATA` (data segment),
+    required, plus `RLIMIT_RSS` only where the system accepts it — a
+    small `RLIMIT_AS` cannot start a normal framework process on macOS,
+    so the preexec raised there and every `--mem` run failed.
+    `sysgov/platform.py:memory_capability` names the kind per platform,
+    and the CLI JSON/info output uses it, so reports stay truthful.
+  - Memory probe: `run_governed` calls
+    `sysgov/memory.py:check_memory_limit` before launch. The probe runs
+    a trivial child under the same preexec limit. A rejected cap raises
+    `GovernorError` with a clear message before the workload starts; a
+    failure inside `preexec_fn` alone surfaces only as a vague
+    subprocess message. The workload never runs unlimited instead.
+  - CPU sampling: Linux sums `/proc/<pid>/stat` for the group. macOS
+    has no /proc; `sysgov/cpu.py:_sample_ps` runs `ps -axo pgid=,time=`
+    and sums the rows for the group. BSD `ps` prints CPU time as a
+    clock value, so `parse_ps_cpu_time` handles
+    `[[days-]hours:]minutes:seconds[.fraction]`. The old sampler used a
+    Linux-only `times` column, returned None on macOS, and the governor
+    then stopped the workload. A sampler failure still returns None and
+    still stops the workload — that fail-loud path stays.
 - Governor failure handling:
   - `sysgov/runner.py:_govern_group` converts a `None` sample into
     `GovernorError` and stores thread errors for the owner thread.
@@ -46,9 +68,11 @@ Technical notes for this change set. The user-facing changelog is
   - `watch --json`: `{pid, status, exit_code, cpu}`.
   - `cpu` record: `{requested_percent, effective_percent, kind:
     average_throttle, hard_cap: false}`.
-  - `memory` record: `{requested_bytes, effective_bytes, kind:
-    per_process_virtual_address_space, resource: RLIMIT_AS,
-    physical_ram: false, combined_child_budget: false}`.
+  - `memory` record: `{requested_bytes, effective_bytes, kind,
+    resource, physical_ram: false, combined_child_budget: false}`.
+    `kind`/`resource` come from `memory_capability()`: Linux reports
+    `per_process_virtual_address_space` / `RLIMIT_AS`; macOS reports
+    `per_process_data_segment` / `RLIMIT_DATA`.
   - Keys are sorted. One record is printed per invocation.
 - Validation: `runner.validate_limits` checks finiteness and range for
   API callers. The CLI type functions check the same rules for text

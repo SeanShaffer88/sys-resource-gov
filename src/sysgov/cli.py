@@ -8,7 +8,7 @@ from typing import List, Optional
 
 from .cpu import cpu_count
 from .memory import total_memory_bytes
-from .platform import UnsupportedPlatformError, capabilities, ensure_supported
+from .platform import UnsupportedPlatformError, capabilities, ensure_supported, memory_capability
 from .runner import GovernorError, run_governed, watch_pid
 from .units import format_bytes, parse_percent, parse_size
 
@@ -63,11 +63,12 @@ def _cpu_record(percent: Optional[float]) -> Optional[dict]:
 def _mem_record(mem_bytes: Optional[int]) -> Optional[dict]:
     if mem_bytes is None:
         return None
+    cap = memory_capability()
     return {
         "requested_bytes": mem_bytes,
         "effective_bytes": mem_bytes,
-        "kind": "per_process_virtual_address_space",
-        "resource": "RLIMIT_AS",
+        "kind": cap["kind"],
+        "resource": cap["resource"],
         "physical_ram": False,
         "combined_child_budget": False,
     }
@@ -78,8 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="sysgov",
         description=(
             "System Resource Governor: throttle average CPU use and cap "
-            "per-process virtual address space during local builds or heavy "
-            "test runs. Linux and macOS only."
+            "per-process memory during local builds or heavy test runs. "
+            "The memory cap kind depends on the platform; run "
+            "`sysgov info` to see the kind this platform applies. "
+            "Linux and macOS only."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -97,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_size,
         default=None,
         metavar="SIZE",
-        help="per-process virtual address-space cap for the command, inherited by its children (e.g. 512M, 2G); not a physical RAM cap",
+        help="per-process memory cap for the command, inherited by its children (e.g. 512M, 2G); virtual address space on Linux, data segment on macOS; not a physical RAM cap",
     )
     run.add_argument("--period", type=_positive_float, default=0.2, help="control period in seconds")
     run.add_argument("--tick", type=_positive_float, default=0.05, help="sampling tick in seconds")
@@ -160,8 +163,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"cpus: {cpu_count()}")
         print(f"memory: {format_bytes(mem) if mem is not None else 'unknown'}")
         print("cpu limit: average throttle over each control period; not a hard cap")
+        cap = caps["memory"]
+        label = (
+            "per-process data segment"
+            if cap["kind"] == "per_process_data_segment"
+            else "per-process virtual address space"
+        )
         print(
-            "memory limit: per-process virtual address space (RLIMIT_AS); "
+            f"memory limit: {label} ({cap['resource']}); "
             "not physical RAM; not one combined budget for all children"
         )
         return 0

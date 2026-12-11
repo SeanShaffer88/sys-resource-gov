@@ -1,8 +1,8 @@
 # sys-resource-gov
 
 **System Resource Governor** — `sysgov` keeps a build or test run from
-taking the whole machine. It throttles average CPU use and caps virtual
-address space while a command runs.
+taking the whole machine. It throttles average CPU use and caps
+per-process memory while a command runs.
 
 ## Quick start
 
@@ -45,11 +45,18 @@ sysgov info --json
   divided by the CPU count from `sysgov info`.
   On a shared or busy host, a workload that stays under the target
   needs no pause. The governor adds no pause in that case.
-- **Memory is a per-process virtual address-space cap.**
-  `run --mem` sets `RLIMIT_AS` in the launched process.
+- **Memory is a per-process cap. The kind depends on the platform.**
+  On Linux, `run --mem` sets `RLIMIT_AS` in the launched process.
+  The cap is a virtual address-space cap.
+  On macOS, `run --mem` sets `RLIMIT_DATA` in the launched process.
+  The cap is a data-segment cap.
+  macOS cannot use a small address-space cap for normal processes.
   Each child gets the same cap.
   The cap is not a physical RAM cap.
   The cap is not one combined budget for all children.
+  sysgov tests the cap before it starts the workload.
+  A cap that the platform rejects stops the run with a clear error.
+  The workload never runs with no limit.
 - **The reported limit is the effective limit.**
   `info --json` reports the capability kinds.
   `run --json` and `watch --json` report the requested and effective limits.
@@ -119,8 +126,11 @@ Python 3.9 or newer is required.
   If sampling fails, the workload stops and sysgov reports the failure.
 - A process can leave its process group.
   A process that leaves the group leaves the governor's reach.
-- `RLIMIT_AS` can fail a program that reserves large virtual space but
-  uses little RAM. Set the cap with care for such programs.
+- On Linux, `RLIMIT_AS` can fail a program that reserves large virtual
+  space but uses little RAM. Set the cap with care for such programs.
+- On macOS, the data-segment cap does not count memory that a program
+  maps but never writes. A program can map more than the cap.
+  The cap still bounds the data the program can own.
 
 ## License
 

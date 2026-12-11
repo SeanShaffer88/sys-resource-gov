@@ -37,9 +37,41 @@ def _sample_procfs(pgid: int) -> float:
     return total
 
 
+def parse_ps_cpu_time(text: str) -> float:
+    """Parse one ``ps`` CPU-time value into seconds.
+
+    BSD ``ps`` (macOS) prints cumulative CPU time as
+    ``[[days-]hours:]minutes:seconds[.fraction]`` — for example
+    ``0:01.23``, ``2:03:04``, or ``1-02:03:04.5``. A bare number is
+    taken as seconds. Raises ValueError on text that fits no shape.
+    """
+    value = text.strip()
+    if not value:
+        raise ValueError("empty ps CPU time")
+    days = 0.0
+    if "-" in value:
+        day_part, value = value.split("-", 1)
+        days = float(day_part) * 86400.0
+    parts = value.split(":")
+    if len(parts) == 1:
+        return days + float(parts[0])
+    if len(parts) == 2:
+        return days + int(parts[0]) * 60.0 + float(parts[1])
+    if len(parts) == 3:
+        return days + int(parts[0]) * 3600.0 + int(parts[1]) * 60.0 + float(parts[2])
+    raise ValueError(f"unparsable ps CPU time: {text!r}")
+
+
 def _sample_ps(pgid: int) -> float:
+    """Group CPU seconds from ``ps``. This is the macOS sampler.
+
+    Linux uses the /proc path instead. BSD ``ps`` has no ``times``
+    column in seconds, so this reads the ``time`` column and parses
+    its clock format. Raises on any real failure; the caller turns
+    that into None, and the governor then fails loud.
+    """
     out = subprocess.run(
-        ["ps", "-eo", "pgid=,times="],
+        ["ps", "-axo", "pgid=,time="],
         capture_output=True,
         text=True,
         check=True,
@@ -50,7 +82,7 @@ def _sample_ps(pgid: int) -> float:
         if len(parts) == 2:
             try:
                 if int(parts[0]) == pgid:
-                    total += float(parts[1])
+                    total += parse_ps_cpu_time(parts[1])
             except ValueError:
                 continue
     return total

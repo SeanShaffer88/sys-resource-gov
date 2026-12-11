@@ -41,6 +41,34 @@ def ensure_supported(platform: Optional[str] = None) -> None:
         raise UnsupportedPlatformError(unsupported_message(platform))
 
 
+def memory_capability(platform: Optional[str] = None) -> dict:
+    """The memory cap this platform really applies.
+
+    Linux caps virtual address space (RLIMIT_AS). macOS rejects a
+    small RLIMIT_AS for normal processes, so Darwin caps the data
+    segment instead (RLIMIT_DATA, with RLIMIT_RSS where the system
+    accepts it). The record names what is actually applied, per
+    platform. It is never a physical RAM cap and never one combined
+    budget shared by all children.
+    """
+    plat = current_platform(platform)
+    if plat == "darwin":
+        return {
+            "kind": "per_process_data_segment",
+            "resource": "RLIMIT_DATA",
+            "scope": "each process in the launched tree gets the same cap",
+            "physical_ram": False,
+            "combined_child_budget": False,
+        }
+    return {
+        "kind": "per_process_virtual_address_space",
+        "resource": "RLIMIT_AS",
+        "scope": "each process in the launched tree gets the same cap",
+        "physical_ram": False,
+        "combined_child_budget": False,
+    }
+
+
 def capabilities(platform: Optional[str] = None) -> dict:
     """Machine-readable capability record. It is stable for scripts."""
     plat = current_platform(platform)
@@ -53,11 +81,5 @@ def capabilities(platform: Optional[str] = None) -> dict:
             "method": "SIGSTOP/SIGCONT duty cycle over a control period",
             "unit": "percent_of_total_machine_capacity",
         },
-        "memory": {
-            "kind": "per_process_virtual_address_space",
-            "resource": "RLIMIT_AS",
-            "scope": "each process in the launched tree gets the same cap",
-            "physical_ram": False,
-            "combined_child_budget": False,
-        },
+        "memory": memory_capability(plat),
     }
