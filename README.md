@@ -1,21 +1,130 @@
 # sys-resource-gov
 
-**System Resource Governor** — throttles CPU usage and memory allocation during
-local builds or heavy testing runs to keep background system performance smooth.
+**System Resource Governor** — `sysgov` keeps a build or test run from
+taking the whole machine. It throttles average CPU use and caps
+per-process memory while a command runs.
 
-**On this page:** [Start here](#start-here) · [Guide](#help-and-reference)
+## Quick start
 
-## Start here
+```sh
+pip install .
+sysgov run --cpu 40 --mem 2G -- make test
+```
 
-`sysgov` wraps a command (or an already-running process) and enforces two kinds
-of limits while it runs:
+Run one command with a CPU limit only:
 
-- **CPU** — a duty-cycle governor keeps the workload's average CPU usage at or
-  below a chosen percentage of total machine capacity by pausing (`SIGSTOP`) and
-  resuming (`SIGCONT`) the whole process group.
-- **Memory** — the command and all its children get a hard address-space cap
-  (`RLIMIT_AS`), so a runaway test or compiler fails fast instead of swapping
-  the machine.
+```sh
+sysgov run --cpu 25 -- pytest -x
+```
+
+Throttle a process that already runs:
+
+```sh
+sysgov watch --pid 4123 --cpu 30
+```
+
+Show machine capacity and the real limit kinds:
+
+```sh
+sysgov info
+sysgov info --json
+```
+
+## What the limits mean
+
+- **CPU is an average throttle. It is not a hard cap.**
+  The governor samples the process group in each control period.
+  The group may use its CPU quota for that period.
+  The governor then pauses the group with `SIGSTOP`.
+  It resumes the group with `SIGCONT` at the period end.
+  Short bursts can pass the target inside one period.
+  The average over many periods stays at or near the target.
+  The tolerance depends on the period and tick.
+  Short periods give a tighter average.
+  Measure the average as CPU seconds used, divided by wall seconds,
+  divided by the CPU count from `sysgov info`.
+  On a shared or busy host, a workload that stays under the target
+  needs no pause. The governor adds no pause in that case.
+- **Memory is a per-process cap. The kind depends on the platform.**
+  On Linux, `run --mem` sets `RLIMIT_AS` in the launched process.
+  The cap is a virtual address-space cap.
+  Each child gets the same cap.
+  The cap is not a physical RAM cap.
+  The cap is not one combined budget for all children.
+  sysgov tests the cap before it starts the workload.
+  A cap that the platform rejects stops the run with a clear error.
+  The workload never runs with no limit.
+- **Memory caps are not supported on macOS.**
+  The macOS kernel refuses every rlimit form for a memory cap.
+  `RLIMIT_DATA`, `RLIMIT_RSS`, and `RLIMIT_AS` fail with EINVAL,
+  or a form is set but does not hold.
+  sysgov tries each form in that order before it gives the result.
+  On macOS, `run --mem` fails before launch with a clear error.
+  The error names macOS, each attempt, and the EINVAL result.
+  The workload does not run.
+  CPU throttling, `watch`, and `info` work on macOS.
+  `sysgov info` reports memory cap support as false on macOS.
+  It gives the reason.
+  Linux memory caps work.
+- **The effective cap can differ from the requested cap.**
+  sysgov tries more than one way to set the cap.
+  The first way the system accepts wins.
+  On Linux, the system can clamp the cap to a lower hard limit.
+  The effective cap is then that lower value.
+  `run --json` reports both values.
+  The record holds `requested_bytes` and `effective_bytes`.
+  The record sets `effective_differs` when the two values differ.
+- **The reported limit is the effective limit.**
+  `info --json` reports the capability kinds.
+  `run --json` and `watch --json` report the requested and effective limits.
+- **A failed control stops the workload.**
+  sysgov does not keep a workload running with no limit.
+  A sampling failure stops the workload.
+  sysgov then reports the failure and exits with a failure code.
+
+## JSON for scripts
+
+`--json` prints one JSON record on stdout.
+Child output goes to stderr in JSON mode.
+Scripts can parse stdout without child text mixed in.
+
+```sh
+sysgov run --json --cpu 40 --mem 2G -- make test
+sysgov watch --json --pid 4123 --cpu 30
+sysgov info --json
+```
+
+`run` keeps the child exit code in normal mode.
+In JSON mode the record also carries that code in `exit_code`.
+Argument boundaries are kept. sysgov passes argv to the OS as-is.
+No shell splits the command.
+
+## Watch safety
+
+- sysgov checks the process identity before it sends any signal.
+  It stores the process start time.
+  It checks the identity again while it watches.
+  A reused PID stops the watch.
+- sysgov refuses to govern its own process group.
+- sysgov refuses to govern itself.
+- A released group is always resumed.
+  Normal end, error, and interrupt paths all send `SIGCONT`.
+  An interrupted watch never leaves a workload suspended by sysgov.
+- `watch` cannot set a memory limit.
+  Memory limits must be set at launch. Use `run` for that.
+
+## Platforms
+
+| Platform | Status |
+| --- | --- |
+| Linux | Tested |
+| macOS | CPU throttle, `watch`, and `info` are supported. Memory caps are not supported: the OS refuses every rlimit form. CI runs on macOS. Local macOS run is not part of this change set. |
+| Windows native | Not supported |
+| WSL2 | Supported for Linux workloads only. It does not govern native Windows processes. |
+
+On an unsupported platform, sysgov prints a clear action message.
+It does not print an import traceback.
+There is no native Windows backend.
 
 ## Install
 
@@ -23,74 +132,29 @@ of limits while it runs:
 pip install .
 ```
 
-Requires Python 3.9+. Works on Linux (via `/proc`) and macOS (via `ps`).
+Python 3.9 or newer is required.
 
-## Help and reference
+## Real limitations
 
-<details>
-<summary>Usage and troubleshooting</summary>
-
-## Usage
-
-Run a build or test suite capped at 40% of total CPU and 2 GiB of memory:
-
-```sh
-sysgov run --cpu 40 --mem 2G -- make test
-```
-
-Run with only a CPU cap:
-
-```sh
-sysgov run --cpu 25 -- pytest -x
-```
-
-Throttle a process that is already running (CPU only — memory limits cannot be
-applied retroactively, use `run` for that). `watch` pauses and resumes the
-entire process group containing the PID; avoid targeting your own process group
-or an interactive shell, since the whole group may freeze:
-
-```sh
-sysgov watch --pid 4123 --cpu 30
-```
-
-Show detected capacity:
-
-```sh
-sysgov info
-```
-
-### Options
-
-| Command | Option | Meaning |
-| --- | --- | --- |
-| `run` | `--cpu PCT` | Max CPU as a percentage of total machine capacity, `0 < PCT <= 100` |
-| `run` | `--mem SIZE` | Max address space for the command and its children, e.g. `512M`, `2G`, `1.5G` |
-| `run` / `watch` | `--period SEC` | Governor control period (default `0.2`) |
-| `run` / `watch` | `--tick SEC` | CPU sampling tick (default `0.05`) |
-| `watch` | `--pid PID` | Process id to govern until it exits |
-
-`run` exits with the wrapped command's exit code and forwards `SIGINT` /
-`SIGTERM` / `SIGHUP` to the command's process group.
-
-## How it works
-
-- The wrapped command is started in its own session/process group, so the
-  governor can address the command and every subprocess it spawns.
-- Each control period the governor samples the group's cumulative CPU time
-  (from `/proc/<pid>/stat` on Linux, `ps` elsewhere). When the group has
-  consumed its quota for the period — `period * cpus * PCT / 100` CPU seconds —
-  it is stopped until the period ends.
-- `--mem` is applied with `resource.setrlimit(RLIMIT_AS)` in the child before
-  `exec`, so the cap is inherited by the whole build tree.
+- The CPU throttle needs permission to signal the target group.
+  Another user's processes cannot be governed.
+- The governor needs CPU sampling.
+  Linux reads `/proc`. macOS reads `ps`.
+  If sampling fails, the workload stops and sysgov reports the failure.
+- A process can leave its process group.
+  A process that leaves the group leaves the governor's reach.
+- On Linux, `RLIMIT_AS` can fail a program that reserves large virtual
+  space but uses little RAM. Set the cap with care for such programs.
+- On macOS, memory caps are not supported.
+  The kernel refuses `RLIMIT_DATA`, `RLIMIT_RSS`, and `RLIMIT_AS`
+  with EINVAL, or a form is set but does not hold.
+  `run --mem` fails before launch on macOS.
+  The workload never runs with no cap.
+  Use a Linux host or a Linux VM for memory-capped runs.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-</details>
-
-<details>
-<summary>Build, tests and automation</summary>
 
 ## Development
 
@@ -98,5 +162,3 @@ MIT — see [LICENSE](LICENSE).
 pip install -e .
 python -m pytest
 ```
-
-</details>

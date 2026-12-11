@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 _SUFFIXES = {
     "": 1,
     "B": 1,
@@ -31,9 +33,14 @@ def parse_size(text: str) -> int:
         value = float(number)
     except ValueError:
         raise ValueError(f"invalid size: {text!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"size must be finite: {text!r}")
     if value <= 0:
         raise ValueError(f"size must be positive: {text!r}")
-    return int(value * _SUFFIXES[suffix])
+    result = value * _SUFFIXES[suffix]
+    if not math.isfinite(result) or result < 1:
+        raise ValueError(f"size is out of range: {text!r}")
+    return int(result)
 
 
 def parse_percent(text: str) -> float:
@@ -42,6 +49,8 @@ def parse_percent(text: str) -> float:
         value = float(text)
     except (TypeError, ValueError):
         raise ValueError(f"invalid percent: {text!r}") from None
+    if not math.isfinite(value):
+        raise ValueError(f"percent must be finite: {text!r}")
     if not 0.0 < value <= 100.0:
         raise ValueError(f"percent must be in (0, 100], got {text!r}")
     return value
