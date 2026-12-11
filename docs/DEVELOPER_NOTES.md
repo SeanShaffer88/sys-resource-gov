@@ -144,6 +144,74 @@ Root causes and fixes:
   burner and a 0.5 s governor period, so the ratio rests on many
   more governed periods. The 1.4 slowdown assertion is unchanged.
 
+## Round 4 — macOS memory cap, candidate attempts
+
+CI on the round-3 head passed Ubuntu and the macOS watch tests.
+Every macOS memory test still failed. The round-3 error surfacing
+did its job: the log named the real fault for caps of 512 MiB and
+64 MiB, in `check_memory_limit`, `spawn_with_memory_limit`, and the
+runner tests:
+
+```text
+RLIMIT_DATA: ValueError: current limit exceeds maximum limit
+```
+
+Diagnosis: CPython's `resource.setrlimit` raises that ValueError
+when the soft value in the pair exceeds the hard value in the pair
+as Python reads them. Round 3 planned one pair per resource from
+the values `getrlimit` returned. On Darwin the hard value Python
+reads for `RLIMIT_DATA` is evidently below even 64 MiB — a small
+sentinel is a known Darwin reporting quirk — and an unprivileged
+process cannot raise a hard limit, so no single planned pair is
+right on every macOS host. The fix does not assume one exact
+quirk. It makes the apply step a robust attempt sequence:
+
+- `memory.plan_rlimit_attempts` is a pure function. It takes the
+  requested cap, the current pair, the platform, and the
+  `RLIM_INFINITY` value, and returns the ordered candidate list.
+  Darwin: `(cap, cap)`, then `(cap, RLIM_INFINITY)`, then
+  `(cap, current_hard)` when the read hard limit is finite and
+  above the cap, then the clamp pair `(hard, hard)` when the read
+  hard limit is finite, positive, and below the cap. Linux:
+  `(cap, cap)` first, then the clamp pair only. Unit tests cover
+  fake readings with hard = 0, hard below the cap, hard above the
+  cap, and hard infinite, on both platforms.
+- `memory.apply_memory_limit` tries the candidates in order for
+  each resource. The first pair the system accepts wins. It
+  returns the applied record for the required resource:
+  `{resource, requested_bytes, effective_bytes, hard_bytes}`.
+  The effective cap is the soft value of the winning pair. When
+  every candidate fails, it raises `MemoryLimitApplyError` listing
+  each attempt (resource, soft, hard) with its real error. The run
+  still fails before the workload starts. It never runs unlimited.
+- Reasoned expectation, not a fact: on macOS the `(cap,
+  RLIM_INFINITY)` candidate is expected to win. It passes
+  CPython's soft/hard check no matter what small sentinel the hard
+  read returned, and the kernel accepts an unlimited hard value
+  when its own hard limit is unlimited, which the sentinel read
+  suggests is a reporting fault rather than a real kernel cap.
+  The clamp candidate is the fallback when the read hard limit is
+  a real finite cap. The next macOS CI run must prove which
+  candidate wins; the applied record in the pipe makes the winner
+  visible in test output if a future round needs it.
+- Effective-cap reporting: the exec wrapper now writes one
+  `applied` record to the pipe after the apply step and before
+  exec (`memory.format_applied_record` /
+  `memory.parse_wrapper_messages`). The record travels over the
+  pipe only, so the target's stdout stays clean in JSON mode.
+  `spawn_with_memory_limit` stores the record on the returned
+  Popen as `memory_applied`. `runner.run_governed` copies it into
+  the caller's `applied_out` dict. The CLI memory record now takes
+  `effective_bytes` and `resource` from that record and adds
+  `effective_differs`. Before round 4 the JSON record simply
+  repeated the requested value as the effective value.
+- `plan_rlimit_values` stays for API compatibility and for the
+  round-3 tests. New code plans with `plan_rlimit_attempts`.
+- The round-3 surfacing test asserted the literal text
+  `RLIMIT_AS`. On macOS the required resource is `RLIMIT_DATA`.
+  The assertion now expects the platform's own required resource
+  name from `memory_limit_specs()`.
+
 ## Verification notes
 
 - Baseline gate on live `main` showed one load-sensitive failure in

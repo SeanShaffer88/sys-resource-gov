@@ -101,7 +101,9 @@ def test_apply_memory_limit_surfaces_the_real_error(monkeypatch):
     text = str(excinfo.value)
     assert "ValueError" in text
     assert "current limit exceeds maximum limit" in text
-    assert "RLIMIT_AS" in text
+    # The required resource name is platform-specific: RLIMIT_AS on
+    # Linux, RLIMIT_DATA on macOS. Expect the platform's own name.
+    assert memory_limit_specs()[0][0] in text
 
 
 def test_wrapper_error_roundtrip():

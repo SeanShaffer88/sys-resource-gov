@@ -60,15 +60,25 @@ def _cpu_record(percent: Optional[float]) -> Optional[dict]:
     }
 
 
-def _mem_record(mem_bytes: Optional[int]) -> Optional[dict]:
+def _mem_record(
+    mem_bytes: Optional[int], applied: Optional[dict] = None
+) -> Optional[dict]:
     if mem_bytes is None:
         return None
     cap = memory_capability()
+    effective = mem_bytes
+    resource = cap["resource"]
+    if applied:
+        if isinstance(applied.get("effective_bytes"), int):
+            effective = applied["effective_bytes"]
+        if applied.get("resource"):
+            resource = applied["resource"]
     return {
         "requested_bytes": mem_bytes,
-        "effective_bytes": mem_bytes,
+        "effective_bytes": effective,
+        "effective_differs": effective != mem_bytes,
         "kind": cap["kind"],
-        "resource": cap["resource"],
+        "resource": resource,
         "physical_ram": False,
         "combined_child_budget": False,
     }
@@ -191,6 +201,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             cmd = cmd[1:]
         if not cmd:
             parser.error("run requires a command, e.g. sysgov run --cpu 40 -- make test")
+        applied: dict = {}
         try:
             rc = run_governed(
                 cmd,
@@ -200,6 +211,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 tick=args.tick,
                 child_stdout=sys.stderr if args.json else None,
                 child_stderr=sys.stderr if args.json else None,
+                applied_out=applied,
             )
         except GovernorError as exc:
             if args.json:
@@ -209,7 +221,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                         "status": "governor_failed",
                         "error": str(exc),
                         "cpu": _cpu_record(args.cpu),
-                        "memory": _mem_record(args.mem),
+                        "memory": _mem_record(args.mem, applied),
                     }
                 )
             print(f"sysgov: {exc}", file=sys.stderr)
@@ -238,7 +250,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "status": "completed",
                     "exit_code": rc,
                     "cpu": _cpu_record(args.cpu),
-                    "memory": _mem_record(args.mem),
+                    "memory": _mem_record(args.mem, applied),
                 }
             )
         return rc

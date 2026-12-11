@@ -309,12 +309,19 @@ def run_governed(
     tick: float = 0.05,
     child_stdout: object = None,
     child_stderr: object = None,
+    applied_out: Optional[dict] = None,
 ) -> int:
     """Run ``command`` in its own process group under CPU/memory governance.
 
     ``command`` is an argv sequence. It is passed to the OS as-is. No shell
     splits or joins it. Returns the command's exit code. A signal-killed
     command maps to the shell convention ``128 + signum``.
+
+    When ``applied_out`` is a dict and a memory cap applies, the
+    applied record (resource, requested bytes, effective bytes) is
+    stored in it. The effective bytes can differ from the request
+    when the platform clamped the cap. Callers use the record to
+    report the cap that really applied.
 
     Raises GovernorError when a requested control cannot be applied or
     stops working. In that case the workload is stopped, not left running.
@@ -343,6 +350,10 @@ def run_governed(
             )
         except MemoryLimitApplyError as exc:
             raise GovernorError(str(exc)) from exc
+        if applied_out is not None:
+            record = getattr(proc, "memory_applied", None)
+            if record is not None:
+                applied_out.update(record)
     else:
         proc = subprocess.Popen(
             list(command),

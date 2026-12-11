@@ -125,30 +125,131 @@ def plan_rlimit_values(
     return soft, hard
 
 
-def apply_memory_limit(limit_bytes: int, platform: Optional[str] = None) -> None:
+def plan_rlimit_attempts(
+    limit_bytes: int,
+    current_soft: int,
+    current_hard: int,
+    *,
+    platform: Optional[str] = None,
+    infinity: Optional[int] = None,
+) -> List[Tuple[int, int]]:
+    """Plan the ordered ``(soft, hard)`` attempts for one rlimit. Pure.
+
+    Round 4. One planned pair is not enough on macOS: Python's
+    ``resource.setrlimit`` refuses a pair whose soft value exceeds
+    the hard value as Python reads it, and the hard value Python
+    reads for ``RLIMIT_DATA`` on Darwin can be a small sentinel (0 or
+    a value far below any useful cap) that does not match the limit
+    the kernel would really accept. An unprivileged process cannot
+    raise a hard limit, so no single pair is right on every host.
+    The apply step therefore tries an ordered candidate list. The
+    first pair the system accepts wins. The soft value of the
+    winning pair is the effective cap.
+
+    Darwin candidates, in order:
+
+    1. ``(cap, cap)`` — the plain pair.
+    2. ``(cap, RLIM_INFINITY)`` — asks the kernel for an unlimited
+       hard limit. This passes Python's soft/hard check even when
+       the hard value Python read was a bogus small sentinel, and
+       the kernel accepts it when its own hard limit is unlimited.
+    3. ``(cap, current_hard)`` when the current hard limit is finite
+       and above the cap — keep the hard limit, set only the soft.
+    4. ``(current_hard, current_hard)`` when the current hard limit
+       is finite, positive, and below the cap — the soft limit is
+       clamped to the hard limit. The effective cap is then the
+       hard limit, not the requested cap. The caller reports that.
+
+    Linux candidates, in order:
+
+    1. ``(cap, cap)`` — the long-standing behavior.
+    2. The clamp pair from step 4, only when it applies.
+
+    ``current_soft`` is accepted for symmetry with the read pair;
+    the plan does not depend on it. ``infinity`` defaults to the
+    platform ``RLIM_INFINITY`` value and is a parameter so tests
+    can pass fake limit readings.
+    """
+    plat = sys.platform if platform is None else platform
+    if infinity is None:
+        infinity = resource.RLIM_INFINITY if resource is not None else -1
+    cap = limit_bytes
+    attempts: List[Tuple[int, int]] = []
+
+    def add(pair: Tuple[int, int]) -> None:
+        if pair not in attempts:
+            attempts.append(pair)
+
+    add((cap, cap))
+    if plat == "darwin":
+        add((cap, infinity))
+        if current_hard != infinity and current_hard > cap:
+            add((cap, current_hard))
+    if current_hard != infinity and 0 < current_hard < cap:
+        add((current_hard, current_hard))
+    return attempts
+
+
+def apply_memory_limit(
+    limit_bytes: int, platform: Optional[str] = None
+) -> Optional[dict]:
     """Apply the memory cap to the calling process. Normal code.
 
     This runs in the exec-wrapper process, not in a ``preexec_fn``.
-    Raises MemoryLimitApplyError with the real exception type and
-    message when a required limit cannot be applied.
+    Each rlimit is set with the ordered candidate list from
+    :func:`plan_rlimit_attempts`. The first candidate the system
+    accepts wins. Returns the applied record for the primary
+    (required) resource: ``{resource, requested_bytes,
+    effective_bytes, hard_bytes}``. ``effective_bytes`` is the soft
+    value that really applied. It can differ from the request when
+    the platform clamped the soft limit to its hard limit.
+
+    Raises MemoryLimitApplyError when every candidate for a
+    required limit fails. The message lists each attempt and its
+    real error. The workload then never starts.
     """
     _validate_limit(limit_bytes)
     plat = sys.platform if platform is None else platform
-    lower_hard = plat != "darwin"
+    applied: Optional[dict] = None
     for name, constant, required in memory_limit_specs(plat):
         try:
             current_soft, current_hard = resource.getrlimit(constant)
-            soft, hard = plan_rlimit_values(
-                limit_bytes, current_soft, current_hard, lower_hard=lower_hard
-            )
-            resource.setrlimit(constant, (soft, hard))
         except (OSError, ValueError) as exc:
             if required:
                 raise MemoryLimitApplyError(
-                    f"{name}: {type(exc).__name__}: {exc}"
+                    f"{name}: could not read the current limit: "
+                    f"{type(exc).__name__}: {exc}"
                 ) from exc
+            continue
+        attempts = plan_rlimit_attempts(
+            limit_bytes, current_soft, current_hard, platform=plat
+        )
+        errors: List[str] = []
+        record: Optional[dict] = None
+        for soft, hard in attempts:
+            try:
+                resource.setrlimit(constant, (soft, hard))
+                record = {
+                    "resource": name,
+                    "requested_bytes": limit_bytes,
+                    "effective_bytes": soft,
+                    "hard_bytes": hard,
+                }
+                break
+            except (OSError, ValueError) as exc:
+                errors.append(
+                    f"{name} (soft={soft}, hard={hard}): "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        if record is None:
+            if required:
+                raise MemoryLimitApplyError("; ".join(errors))
             # Not-required limits (RLIMIT_RSS on Darwin) are applied
             # only where the system accepts them.
+            continue
+        if required and applied is None:
+            applied = record
+    return applied
 
 
 def memory_limit_preexec(limit_bytes: int) -> Callable[[], None]:
@@ -229,6 +330,62 @@ def parse_wrapper_error(data: bytes) -> Tuple[str, int, str]:
     return "unknown", 0, text
 
 
+def format_applied_record(record: dict) -> bytes:
+    """Encode the wrapper success record. Pure.
+
+    Format: ``applied<TAB>resource<TAB>effective_bytes<TAB>hard_bytes``
+    plus a newline. The wrapper writes this record to the pipe after
+    the cap applies and before it execs the target, so the parent
+    learns the effective cap. The record goes over the pipe only.
+    The target's stdout stays clean.
+    """
+    text = (
+        f"applied\t{record['resource']}\t{record['effective_bytes']}"
+        f"\t{record['hard_bytes']}\n"
+    )
+    return text.encode("utf-8", "replace")
+
+
+def parse_applied_record(text: str) -> Optional[dict]:
+    """Decode one ``applied`` record line. Pure. None when malformed."""
+    parts = text.strip().split("\t")
+    if len(parts) != 4 or parts[0] != "applied":
+        return None
+    try:
+        return {
+            "resource": parts[1],
+            "effective_bytes": int(parts[2]),
+            "hard_bytes": int(parts[3]),
+        }
+    except ValueError:
+        return None
+
+
+def parse_wrapper_messages(
+    data: bytes,
+) -> Tuple[Optional[dict], Optional[Tuple[str, int, str]]]:
+    """Split wrapper pipe output into (applied record, error). Pure.
+
+    On success the pipe holds one ``applied`` line and then reaches
+    end-of-file when the wrapper execs. On an exec failure the pipe
+    holds the applied line and then one error record. On an apply
+    failure it holds one error record only. Either part can be
+    None. Bad data still surfaces as an ``unknown`` error.
+    """
+    if not data:
+        return None, None
+    text = data.decode("utf-8", "replace")
+    applied: Optional[dict] = None
+    rest = text
+    if text.startswith("applied\t"):
+        line, _, remainder = text.partition("\n")
+        applied = parse_applied_record(line)
+        rest = remainder
+    if not rest.strip():
+        return applied, None
+    return applied, parse_wrapper_error(rest.encode("utf-8", "replace"))
+
+
 def spawn_with_memory_limit(
     command: Sequence[str],
     limit_bytes: int,
@@ -242,7 +399,13 @@ def spawn_with_memory_limit(
     failure raises the matching OSError (FileNotFoundError for a
     missing program), so callers keep the same error contract as a
     plain Popen launch. On success the returned Popen is the target
-    process itself: the wrapper exec'd into it.
+    process itself: the wrapper exec'd into it. The returned Popen
+    also carries a ``memory_applied`` attribute: the applied record
+    the wrapper reported over the pipe (see
+    :func:`format_applied_record`), or None when the wrapper
+    reported none. Its ``effective_bytes`` is the cap that really
+    applies. It can differ from ``limit_bytes`` when the platform
+    clamped the soft limit to its hard limit.
     """
     _validate_limit(limit_bytes)
     if not command:
@@ -280,7 +443,11 @@ def spawn_with_memory_limit(
             chunks.append(chunk)
     finally:
         os.close(err_r)
-    if chunks:
+    applied, error = parse_wrapper_messages(b"".join(chunks))
+    if applied is not None:
+        applied["requested_bytes"] = limit_bytes
+    proc.memory_applied = applied  # type: ignore[attr-defined]
+    if error is not None:
         # The wrapper reports a failure, then exits. The target never
         # ran. Surface the real error; never run unlimited instead.
         try:
@@ -288,7 +455,7 @@ def spawn_with_memory_limit(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        kind, err_no, text = parse_wrapper_error(b"".join(chunks))
+        kind, err_no, text = error
         if kind == "exec":
             raise wrapper_exec_exception(err_no, text)
         cap = memory_capability()

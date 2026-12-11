@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- sysgov now tries more than one pair of values to set the memory cap.
+- The first pair the system accepts sets the cap.
+- sysgov now reports the cap that the system accepted.
+- The report names this value the effective cap.
+- The effective cap can be lower than the requested cap.
+- The system hard limit can force the lower value on macOS.
+- `run --json` now shows the requested cap and the effective cap.
+- The record now marks a cap that differs from the request.
+- A cap that no pair can set still stops the run.
+- The error now lists each pair and its fault.
+
 - sysgov now sets the memory cap in a small launcher process.
 - The launcher sets the cap before it starts the command.
 - A cap fault now shows the real error text.

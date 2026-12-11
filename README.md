@@ -57,6 +57,14 @@ sysgov info --json
   sysgov tests the cap before it starts the workload.
   A cap that the platform rejects stops the run with a clear error.
   The workload never runs with no limit.
+- **The effective cap can differ from the requested cap.**
+  sysgov tries more than one way to set the cap.
+  The first way the system accepts wins.
+  On macOS, the system can clamp the cap to a lower hard limit.
+  The effective cap is then that lower value.
+  `run --json` reports both values.
+  The record holds `requested_bytes` and `effective_bytes`.
+  The record sets `effective_differs` when the two values differ.
 - **The reported limit is the effective limit.**
   `info --json` reports the capability kinds.
   `run --json` and `watch --json` report the requested and effective limits.
@@ -131,6 +139,13 @@ Python 3.9 or newer is required.
 - On macOS, the data-segment cap does not count memory that a program
   maps but never writes. A program can map more than the cap.
   The cap still bounds the data the program can own.
+- On macOS, the effective cap can be lower than the requested cap.
+  The system reports a hard limit for the data segment.
+  sysgov cannot raise that hard limit.
+  sysgov then clamps the cap to the hard limit.
+  The run still enforces a cap.
+  The cap is the lower value.
+  `run --json` shows the lower value in `effective_bytes`.
 
 ## License
 
