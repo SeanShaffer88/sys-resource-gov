@@ -30,6 +30,33 @@ def _const(name: str) -> int:
 
 
 def test_darwin_candidates_are_tried_in_order(monkeypatch) -> None:
+    # Darwin defines RLIMIT_AS as an alias of RLIMIT_RSS, so the raw
+    # constants cannot tell the RSS and AS attempts apart. Give each
+    # candidate name a unique stand-in constant, so the tried order
+    # can be asserted by name.
+    real_specs = memory.memory_limit_specs("darwin")
+    stand_ins = {}
+    fake_specs = []
+    for index, (name, _value, required) in enumerate(real_specs):
+        stand_in = 100 + index
+        stand_ins[stand_in] = name
+        fake_specs.append((name, stand_in, required))
+    real_specs_fn = memory.memory_limit_specs
+
+    def fake_specs_fn(platform=None):
+        if platform == "darwin":
+            return list(fake_specs)
+        return real_specs_fn(platform)
+
+    monkeypatch.setattr(memory, "memory_limit_specs", fake_specs_fn)
+    monkeypatch.setattr(
+        memory.resource,
+        "getrlimit",
+        lambda _constant: (
+            memory.resource.RLIM_INFINITY,
+            memory.resource.RLIM_INFINITY,
+        ),
+    )
     tried = []
 
     def fake_setrlimit(constant: int, soft: int, hard: int) -> None:
@@ -41,10 +68,11 @@ def test_darwin_candidates_are_tried_in_order(monkeypatch) -> None:
         memory.apply_memory_limit(CAP, platform="darwin")
     order = []
     for constant in tried:
-        if constant not in order:
-            order.append(constant)
+        name = stand_ins[constant]
+        if name not in order:
+            order.append(name)
     expected = [
-        _const(name)
+        name
         for name in ("RLIMIT_DATA", "RLIMIT_RSS", "RLIMIT_AS")
         if memory._constant(name, False) is not None
     ]
