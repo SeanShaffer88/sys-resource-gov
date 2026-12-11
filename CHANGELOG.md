@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.4.0
 
 - sysgov now tries each macOS memory cap form in order.
 - The order is data segment, resident set, and address space.

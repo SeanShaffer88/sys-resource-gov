@@ -265,3 +265,10 @@ quirk. It makes the apply step a robust attempt sequence:
   average against visible capacity, not against one core.
 - Known gap: a workload that calls `setsid` or `setpgid` to leave its
   group leaves the governor's reach. This is stated in the README.
+
+## Release v0.4.0
+
+- Release base: main at merge commit 41f983a (PR #3).
+- Version sources: pyproject.toml and src/sysgov/__init__.py, both set to 0.4.0. Remote tags already reached v0.3.0 while pyproject still read 0.1.0; 0.4.0 is the next minor tag in that sequence.
+- Release mechanics: no release workflow exists (only tests.yml). The release is a manual tag plus a GitHub release with the wheel and sdist built locally and attached by hand.
+- Verified at merge: full CI green on Linux (Python 3.9-3.13) and macOS (3.12, 3.13). macOS memory caps report unsupported by measured probe; the OS returns EINVAL for every rlimit form (DATA, RSS, AS alias). Linux caps enforce as documented.
