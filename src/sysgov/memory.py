@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import subprocess
@@ -190,6 +191,69 @@ def plan_rlimit_attempts(
     return attempts
 
 
+# --- setrlimit backends ---------------------------------------------------
+#
+# Round 5. On Darwin, CPython's ``resource.setrlimit`` is the blocker:
+# its own validation refuses every pair the macOS CI tried, including
+# equal soft/hard pairs and a pair whose hard value is the platform
+# infinity, so the kernel call is never reached. The libc
+# ``setrlimit`` call itself works on macOS (the shell's ``ulimit``
+# uses it). The Darwin backend therefore calls libc ``setrlimit``
+# directly through ctypes. Linux keeps the ``resource`` module path.
+# Reading constants and current limits through ``resource`` is fine
+# on both platforms; only the Darwin set call is broken.
+
+_UINT64_MAX = (1 << 64) - 1
+
+
+class _RlimitStruct(ctypes.Structure):
+    """The C ``struct rlimit``: two unsigned 64-bit fields."""
+
+    _fields_ = [("rlim_cur", ctypes.c_uint64), ("rlim_max", ctypes.c_uint64)]
+
+
+def _rlim_uint(value: int) -> int:
+    """Map a Python rlimit value to the C unsigned 64-bit value. Pure.
+
+    ``RLIM_INFINITY`` reads as -1 through the ``resource`` module on
+    some platforms. In C it is the all-ones unsigned value.
+    """
+    return int(value) & _UINT64_MAX
+
+
+def _make_rlimit(soft: int, hard: int) -> _RlimitStruct:
+    """Build one ``struct rlimit`` for a ``(soft, hard)`` pair. Pure."""
+    return _RlimitStruct(_rlim_uint(soft), _rlim_uint(hard))
+
+
+def _libc_setrlimit(constant: int, soft: int, hard: int) -> None:
+    """Call libc ``setrlimit`` directly. Darwin only.
+
+    Raises OSError with the real errno when the call returns -1.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    setrlimit = libc.setrlimit
+    setrlimit.argtypes = [ctypes.c_int, ctypes.POINTER(_RlimitStruct)]
+    setrlimit.restype = ctypes.c_int
+    pair = _make_rlimit(soft, hard)
+    if setrlimit(int(constant), ctypes.byref(pair)) != 0:
+        err_no = ctypes.get_errno()
+        raise OSError(err_no, os.strerror(err_no))
+
+
+def _resource_setrlimit(constant: int, soft: int, hard: int) -> None:
+    """Set one rlimit through the ``resource`` module. Non-Darwin."""
+    resource.setrlimit(constant, (soft, hard))
+
+
+def _setrlimit_for(platform: Optional[str] = None) -> Callable[[int, int, int], None]:
+    """Return the setrlimit backend for a platform. Pure selection."""
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        return _libc_setrlimit
+    return _resource_setrlimit
+
+
 def apply_memory_limit(
     limit_bytes: int, platform: Optional[str] = None
 ) -> Optional[dict]:
@@ -197,7 +261,9 @@ def apply_memory_limit(
 
     This runs in the exec-wrapper process, not in a ``preexec_fn``.
     Each rlimit is set with the ordered candidate list from
-    :func:`plan_rlimit_attempts`. The first candidate the system
+    :func:`plan_rlimit_attempts`, through the platform backend from
+    :func:`_setrlimit_for` (libc directly on Darwin, the
+    ``resource`` module elsewhere). The first candidate the system
     accepts wins. Returns the applied record for the primary
     (required) resource: ``{resource, requested_bytes,
     effective_bytes, hard_bytes}``. ``effective_bytes`` is the soft
@@ -210,6 +276,7 @@ def apply_memory_limit(
     """
     _validate_limit(limit_bytes)
     plat = sys.platform if platform is None else platform
+    setrlimit = _setrlimit_for(plat)
     applied: Optional[dict] = None
     for name, constant, required in memory_limit_specs(plat):
         try:
@@ -228,7 +295,7 @@ def apply_memory_limit(
         record: Optional[dict] = None
         for soft, hard in attempts:
             try:
-                resource.setrlimit(constant, (soft, hard))
+                setrlimit(constant, soft, hard)
                 record = {
                     "resource": name,
                     "requested_bytes": limit_bytes,

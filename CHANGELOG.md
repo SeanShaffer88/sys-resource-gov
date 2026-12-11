@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- sysgov now sets the macOS memory cap with a direct system call.
+- The old Python call refused each pair on macOS.
+- The direct call reaches the system.
+- The cap pairs and the effective cap report stay the same.
+- A failed direct call now shows the real system error.
 - sysgov now tries more than one pair of values to set the memory cap.
 - The first pair the system accepts sets the cap.
 - sysgov now reports the cap that the system accepted.
