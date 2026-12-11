@@ -60,9 +60,16 @@ def test_watch_rejects_tick_greater_than_period():
     assert excinfo.value.code == 2
 
 
-def test_run_with_mem_limit(capsys):
+def test_run_with_mem_limit(capsys, memory_mode):
     hog = "bytearray(256 * 1024 * 1024)"
-    assert main(["run", "--mem", "64M", "--", sys.executable, "-c", hog]) != 0
+    rc = main(["run", "--mem", "64M", "--", sys.executable, "-c", hog])
+    assert rc != 0
+    if memory_mode(64 * 1024**2) == "unsupported":
+        # macOS: exit 126 before launch, with the unsupported error.
+        assert rc == 126
+        err = capsys.readouterr().err
+        assert "macOS" in err
+        assert "not supported" in err
 
 
 def test_run_missing_command_returns_127(capsys):

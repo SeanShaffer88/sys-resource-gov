@@ -53,35 +53,63 @@ def _constant(name: str, required: bool, module: object = None) -> Optional[int]
     return int(value)
 
 
+#: The Darwin candidate resources, in the order the apply step tries
+#: them (round 6). DATA goes first: it is the real data-segment cap.
+#: RSS and AS follow. No single candidate is required on Darwin; the
+#: candidate set is. The first candidate the kernel accepts, and that
+#: a probe process can run and be held under, is the cap.
+DARWIN_MEMORY_CANDIDATES = ("RLIMIT_DATA", "RLIMIT_RSS", "RLIMIT_AS")
+
+
 def memory_limit_specs(
     platform: Optional[str] = None,
 ) -> List[Tuple[str, int, bool]]:
     """The rlimits the memory cap applies, as ``(name, constant, required)``.
 
     Linux: RLIMIT_AS (virtual address space), required.
-    macOS: RLIMIT_DATA (data segment), required. RLIMIT_AS is not
-    usable there: a normal framework process maps far more virtual
-    space than a useful cap, so the set fails or the child cannot
-    start. RLIMIT_RSS is added as not required: Darwin accepts it on
-    some versions only, so it is applied where the system takes it.
-    Every constant is resolved with ``getattr`` and skipped cleanly
-    when the platform lacks it.
+    macOS: an ordered candidate list — RLIMIT_DATA, then RLIMIT_RSS,
+    then RLIMIT_AS — with no single candidate required. Round 6: the
+    macOS kernel answers EINVAL to finite RLIMIT_DATA values, so the
+    apply step tries each candidate in order and the first one the
+    system accepts wins. When every candidate fails, the cap is
+    unsupported on macOS and the run fails before launch (see
+    :func:`memory_unsupported_message`). Every constant is resolved
+    with ``getattr`` and skipped cleanly when the platform lacks it.
     """
     plat = sys.platform if platform is None else platform
     if resource is None:
         raise UnsupportedPlatformError(unsupported_message(plat))
     if plat == "darwin":
         specs: List[Tuple[str, int, bool]] = []
-        data = _constant("RLIMIT_DATA", True)
-        assert data is not None  # required: _constant raises when missing
-        specs.append(("RLIMIT_DATA", data, True))
-        rss = _constant("RLIMIT_RSS", False)
-        if rss is not None:
-            specs.append(("RLIMIT_RSS", rss, False))
+        for name in DARWIN_MEMORY_CANDIDATES:
+            value = _constant(name, False)
+            if value is not None:
+                specs.append((name, value, False))
+        if not specs:
+            raise UnsupportedPlatformError(
+                "this platform has no memory-cap rlimit; "
+                + unsupported_message(plat)
+            )
         return specs
     aspace = _constant("RLIMIT_AS", True)
     assert aspace is not None  # required: _constant raises when missing
     return [("RLIMIT_AS", aspace, True)]
+
+
+def memory_unsupported_message(limit_bytes: int, detail: str) -> str:
+    """The clear error for a memory cap macOS refuses. Pure wording.
+
+    It names macOS, states that memory caps are not supported there,
+    and carries the detail: each rlimit attempt with its real error
+    (EINVAL from the kernel), or the probe result that showed the
+    cap does not hold. The workload never runs in this case.
+    """
+    return (
+        f"memory limit of {limit_bytes} bytes could not be applied "
+        f"on macOS: memory caps are not supported on macOS. {detail} "
+        "The workload did not run. CPU throttling, watch, and info "
+        "still work on macOS. Memory caps work on Linux."
+    )
 
 
 def memory_limit_resources(platform: Optional[str] = None) -> List[Tuple[int, bool]]:
@@ -254,6 +282,49 @@ def _setrlimit_for(platform: Optional[str] = None) -> Callable[[int, int, int], 
     return _resource_setrlimit
 
 
+def _apply_darwin_candidates(
+    limit_bytes: int,
+    setrlimit: Callable[[int, int, int], None],
+) -> dict:
+    """Try each Darwin candidate resource in order. Round 6.
+
+    DATA first, then RSS, then AS, each through the libc backend.
+    The first resource whose candidate pair the kernel accepts wins,
+    and its record is returned. Every attempt's real error (the
+    kernel errno, EINVAL for the refusals seen on macOS) is kept.
+    When every candidate fails, MemoryLimitApplyError lists them
+    all, and the caller turns that into the unsupported message.
+    """
+    errors: List[str] = []
+    for name, constant, _required in memory_limit_specs("darwin"):
+        try:
+            current_soft, current_hard = resource.getrlimit(constant)
+        except (OSError, ValueError) as exc:
+            errors.append(
+                f"{name}: could not read the current limit: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            continue
+        attempts = plan_rlimit_attempts(
+            limit_bytes, current_soft, current_hard, platform="darwin"
+        )
+        for soft, hard in attempts:
+            try:
+                setrlimit(constant, soft, hard)
+                return {
+                    "resource": name,
+                    "requested_bytes": limit_bytes,
+                    "effective_bytes": soft,
+                    "hard_bytes": hard,
+                }
+            except (OSError, ValueError) as exc:
+                errors.append(
+                    f"{name} (soft={soft}, hard={hard}): "
+                    f"{type(exc).__name__}: {exc}"
+                )
+    raise MemoryLimitApplyError("; ".join(errors))
+
+
 def apply_memory_limit(
     limit_bytes: int, platform: Optional[str] = None
 ) -> Optional[dict]:
@@ -270,6 +341,11 @@ def apply_memory_limit(
     value that really applied. It can differ from the request when
     the platform clamped the soft limit to its hard limit.
 
+    On Darwin there is no single required resource: the apply step
+    tries the candidate resources in order (see
+    :func:`_apply_darwin_candidates`) and the first one the kernel
+    accepts is the cap.
+
     Raises MemoryLimitApplyError when every candidate for a
     required limit fails. The message lists each attempt and its
     real error. The workload then never starts.
@@ -277,6 +353,8 @@ def apply_memory_limit(
     _validate_limit(limit_bytes)
     plat = sys.platform if platform is None else platform
     setrlimit = _setrlimit_for(plat)
+    if plat == "darwin":
+        return _apply_darwin_candidates(limit_bytes, setrlimit)
     applied: Optional[dict] = None
     for name, constant, required in memory_limit_specs(plat):
         try:
@@ -460,6 +538,29 @@ def spawn_with_memory_limit(
 ) -> "subprocess.Popen[bytes]":
     """Spawn ``command`` under the memory cap through the exec wrapper.
 
+    On Darwin the spawn first takes the probe verdict for this cap
+    (see :func:`probe_memory_cap`). A cap that every rlimit form
+    refuses, or that is set but does not hold, raises
+    MemoryLimitApplyError with the unsupported message here too, so
+    no caller can launch a workload under a cap that is not real.
+    The probe is cached, and a real launch already paid for it
+    through ``check_memory_limit``.
+    """
+    _validate_limit(limit_bytes)
+    if sys.platform == "darwin":
+        _applied, problem = probe_memory_cap(limit_bytes)
+        if problem is not None:
+            raise MemoryLimitApplyError(problem)
+    return _spawn_with_memory_limit(command, limit_bytes, **popen_kwargs)
+
+
+def _spawn_with_memory_limit(
+    command: Sequence[str],
+    limit_bytes: int,
+    **popen_kwargs: object,
+) -> "subprocess.Popen[bytes]":
+    """Spawn ``command`` under the memory cap through the exec wrapper.
+
     The wrapper reports an apply failure before it execs. This
     function reads that report: an apply failure raises
     MemoryLimitApplyError with the real error text, and an exec
@@ -525,6 +626,16 @@ def spawn_with_memory_limit(
         kind, err_no, text = error
         if kind == "exec":
             raise wrapper_exec_exception(err_no, text)
+        if sys.platform == "darwin":
+            # Round 6: every Darwin candidate failed in the wrapper.
+            # The honest outcome is the unsupported message. It names
+            # macOS and lists each attempt with its real error.
+            raise MemoryLimitApplyError(
+                memory_unsupported_message(
+                    limit_bytes,
+                    f"The kernel refused every rlimit form: {text}.",
+                )
+            )
         cap = memory_capability()
         raise MemoryLimitApplyError(
             f"memory limit of {limit_bytes} bytes could not be applied "
@@ -533,54 +644,138 @@ def spawn_with_memory_limit(
     return proc
 
 
-def check_memory_limit(limit_bytes: int) -> Optional[str]:
-    """Probe whether the memory cap can be applied on this platform.
+#: Extra bytes the Darwin enforcement probe allocates past the cap.
+_ENFORCEMENT_PROBE_MARGIN = 64 * 1024**2
 
-    Runs a trivial child under the same cap, through the same exec
-    wrapper as a real launch. Returns None when the cap applies.
-    Returns a clear error text when it does not. The text carries the
-    real child-side error. The caller can then fail before the real
-    workload starts. The workload never runs unlimited in silence.
+_probe_cache: dict = {}
+
+
+def _wait_probe(proc: "subprocess.Popen[bytes]") -> Optional[int]:
+    """Wait for a probe process. Returns its status, or None on timeout."""
+    try:
+        return proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return None
+
+
+def probe_memory_cap(
+    limit_bytes: int,
+) -> Tuple[Optional[dict], Optional[str]]:
+    """Probe the memory cap on this host. Cached per cap size.
+
+    Returns ``(applied_record, problem)``. Exactly one of the two is
+    not None. The probe runs through the same exec wrapper as a real
+    launch: a trivial child must start and exit clean under the cap.
+
+    On Darwin the probe goes one step further (round 6). A candidate
+    resource counts only when it also holds: a second probe child
+    that allocates past the cap must fail. A resource the kernel
+    accepts but does not enforce — or one under which a minimal
+    process cannot even start — is not a cap. When no candidate
+    holds, the problem text is the unsupported message: it names
+    macOS, the attempts, and the EINVAL result.
     """
     _validate_limit(limit_bytes)
+    if limit_bytes in _probe_cache:
+        return _probe_cache[limit_bytes]
+    result = _probe_memory_cap_uncached(limit_bytes)
+    _probe_cache[limit_bytes] = result
+    return result
+
+
+def _probe_memory_cap_uncached(
+    limit_bytes: int,
+) -> Tuple[Optional[dict], Optional[str]]:
+    darwin = sys.platform == "darwin"
     try:
         memory_limit_specs()
     except (UnsupportedPlatformError, ValueError) as exc:
-        return str(exc)
+        return None, str(exc)
     try:
-        proc = spawn_with_memory_limit(
+        proc = _spawn_with_memory_limit(
             [sys.executable, "-c", "pass"],
             limit_bytes,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
     except MemoryLimitApplyError as exc:
-        return str(exc)
+        return None, str(exc)
     except OSError as exc:
+        if darwin:
+            return None, memory_unsupported_message(
+                limit_bytes,
+                f"The cap could not be set: {type(exc).__name__}: {exc}.",
+            )
         cap = memory_capability()
-        return (
+        return None, (
             f"memory limit of {limit_bytes} bytes could not be applied "
             f"on this platform ({cap['resource']}): {type(exc).__name__}: {exc}"
         )
-    try:
-        returncode = proc.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        cap = memory_capability()
-        return (
-            f"memory limit of {limit_bytes} bytes could not be applied "
-            f"on this platform ({cap['resource']}): a probe process "
-            "under the cap did not exit in time"
+    applied = getattr(proc, "memory_applied", None)
+    returncode = _wait_probe(proc)
+    if returncode is None or returncode != 0:
+        detail = (
+            "a probe process under the cap did not exit in time"
+            if returncode is None
+            else f"a probe process under the cap exited with status {returncode}"
         )
-    if returncode != 0:
+        if darwin:
+            resource = applied["resource"] if applied else "the winning rlimit"
+            return None, memory_unsupported_message(
+                limit_bytes,
+                f"{resource} was set, but {detail}. "
+                "A cap a minimal process cannot run under is not a cap.",
+            )
         cap = memory_capability()
-        return (
+        return None, (
             f"memory limit of {limit_bytes} bytes could not be applied "
-            f"on this platform ({cap['resource']}): a probe process "
-            f"under the cap exited with status {returncode}"
+            f"on this platform ({cap['resource']}): {detail}"
         )
-    return None
+    if darwin:
+        # Enforcement probe: a child that allocates past the cap
+        # must fail. If it runs clean, the winning resource does not
+        # hold, and the honest outcome is the unsupported message.
+        hog = (
+            f"x = bytearray({limit_bytes + _ENFORCEMENT_PROBE_MARGIN})\n"
+            "print(len(x))\n"
+        )
+        try:
+            hog_proc = _spawn_with_memory_limit(
+                [sys.executable, "-c", hog],
+                limit_bytes,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except (MemoryLimitApplyError, OSError) as exc:
+            return None, str(exc)
+        hog_rc = _wait_probe(hog_proc)
+        if hog_rc == 0:
+            resource = applied["resource"] if applied else "the winning rlimit"
+            return None, memory_unsupported_message(
+                limit_bytes,
+                f"{resource} was set, but a process that allocated "
+                f"{limit_bytes + _ENFORCEMENT_PROBE_MARGIN} bytes "
+                "ran clean past the cap. The limit does not hold.",
+            )
+    return applied, None
+
+
+def check_memory_limit(limit_bytes: int) -> Optional[str]:
+    """Probe whether the memory cap can be applied on this platform.
+
+    Runs a trivial child under the same cap, through the same exec
+    wrapper as a real launch. Returns None when the cap applies.
+    Returns a clear error text when it does not. The text carries the
+    real child-side error. On macOS, when every rlimit form is
+    refused or does not hold, the text is the unsupported message.
+    The caller can then fail before the real workload starts. The
+    workload never runs unlimited in silence.
+    """
+    _validate_limit(limit_bytes)
+    _applied, problem = probe_memory_cap(limit_bytes)
+    return problem
 
 
 def total_memory_bytes() -> Optional[int]:

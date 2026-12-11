@@ -48,19 +48,28 @@ sysgov info --json
 - **Memory is a per-process cap. The kind depends on the platform.**
   On Linux, `run --mem` sets `RLIMIT_AS` in the launched process.
   The cap is a virtual address-space cap.
-  On macOS, `run --mem` sets `RLIMIT_DATA` in the launched process.
-  The cap is a data-segment cap.
-  macOS cannot use a small address-space cap for normal processes.
   Each child gets the same cap.
   The cap is not a physical RAM cap.
   The cap is not one combined budget for all children.
   sysgov tests the cap before it starts the workload.
   A cap that the platform rejects stops the run with a clear error.
   The workload never runs with no limit.
+- **Memory caps are not supported on macOS.**
+  The macOS kernel refuses every rlimit form for a memory cap.
+  `RLIMIT_DATA`, `RLIMIT_RSS`, and `RLIMIT_AS` fail with EINVAL,
+  or a form is set but does not hold.
+  sysgov tries each form in that order before it gives the result.
+  On macOS, `run --mem` fails before launch with a clear error.
+  The error names macOS, each attempt, and the EINVAL result.
+  The workload does not run.
+  CPU throttling, `watch`, and `info` work on macOS.
+  `sysgov info` reports memory cap support as false on macOS.
+  It gives the reason.
+  Linux memory caps work.
 - **The effective cap can differ from the requested cap.**
   sysgov tries more than one way to set the cap.
   The first way the system accepts wins.
-  On macOS, the system can clamp the cap to a lower hard limit.
+  On Linux, the system can clamp the cap to a lower hard limit.
   The effective cap is then that lower value.
   `run --json` reports both values.
   The record holds `requested_bytes` and `effective_bytes`.
@@ -109,7 +118,7 @@ No shell splits the command.
 | Platform | Status |
 | --- | --- |
 | Linux | Tested |
-| macOS | Supported by the same POSIX code. CI runs on macOS. Local macOS run is not part of this change set. |
+| macOS | CPU throttle, `watch`, and `info` are supported. Memory caps are not supported: the OS refuses every rlimit form. CI runs on macOS. Local macOS run is not part of this change set. |
 | Windows native | Not supported |
 | WSL2 | Supported for Linux workloads only. It does not govern native Windows processes. |
 
@@ -136,16 +145,12 @@ Python 3.9 or newer is required.
   A process that leaves the group leaves the governor's reach.
 - On Linux, `RLIMIT_AS` can fail a program that reserves large virtual
   space but uses little RAM. Set the cap with care for such programs.
-- On macOS, the data-segment cap does not count memory that a program
-  maps but never writes. A program can map more than the cap.
-  The cap still bounds the data the program can own.
-- On macOS, the effective cap can be lower than the requested cap.
-  The system reports a hard limit for the data segment.
-  sysgov cannot raise that hard limit.
-  sysgov then clamps the cap to the hard limit.
-  The run still enforces a cap.
-  The cap is the lower value.
-  `run --json` shows the lower value in `effective_bytes`.
+- On macOS, memory caps are not supported.
+  The kernel refuses `RLIMIT_DATA`, `RLIMIT_RSS`, and `RLIMIT_AS`
+  with EINVAL, or a form is set but does not hold.
+  `run --mem` fails before launch on macOS.
+  The workload never runs with no cap.
+  Use a Linux host or a Linux VM for memory-capped runs.
 
 ## License
 

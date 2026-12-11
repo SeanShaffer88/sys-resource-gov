@@ -212,6 +212,42 @@ quirk. It makes the apply step a robust attempt sequence:
   The assertion now expects the platform's own required resource
   name from `memory_limit_specs()`.
 
+## Round 6 — final Darwin memory design
+
+- Round 5 removed the Python layer from the path. The macOS CI
+  then showed the kernel itself answering the libc call:
+  `RLIMIT_DATA` with `(cap, cap)` and with `(cap, RLIM_INFINITY)`
+  both return EINVAL on the macOS runner. No pair planning can fix
+  a kernel refusal.
+- The Darwin apply step now tries the candidate resources in
+  order, through the libc backend only: `RLIMIT_DATA` `(cap, cap)`
+  first, then `RLIMIT_RSS` `(cap, cap)`, then `RLIMIT_AS`
+  `(cap, cap)`. Each attempt's real errno stays in the error
+  record. A candidate counts as a win only when it also holds:
+  `probe_memory_cap` runs a trivial child under the cap, then a
+  child that allocates past the cap and must fail. A resource that
+  is set but not held is not a cap.
+- When every candidate fails or does not hold, the outcome is the
+  honest platform result: memory caps are unsupported on macOS.
+  `check_memory_limit` and `run --mem` fail before launch with
+  `memory_unsupported_message` — it names macOS, the attempts, and
+  the EINVAL result, and states that the workload did not run.
+  `spawn_with_memory_limit` takes the same probe verdict on
+  Darwin, so no caller can launch under a cap that is not real.
+  CPU throttle, `watch`, and `info` keep working on macOS.
+- Capabilities report the measured truth. The Darwin memory
+  record carries `supported` and, when false, `reason`. For the
+  current host the record comes from the cached probe; a static
+  query reports the documented outcome. The CLI run record reports
+  `effective_bytes` as null when no cap applied, never the
+  requested value dressed as an effective one.
+- Tests decide the expected macOS outcome in one place: the
+  session `memory_mode` fixture in `tests/conftest.py`. It asks
+  the product probe per cap size and returns `enforced` or
+  `unsupported`. Memory tests assert enforcement in the first
+  case and the unsupported error, with no workload run, in the
+  second. No Linux assertion changed.
+
 ## Verification notes
 
 - Baseline gate on live `main` showed one load-sensitive failure in

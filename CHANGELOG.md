@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- sysgov now tries each macOS memory cap form in order.
+- The order is data segment, resident set, and address space.
+- The macOS system refuses each form.
+- The refusal is a kernel error.
+- `run --mem` now stops before launch on macOS.
+- The error names macOS and each attempt.
+- The workload does not run.
+- `info` now reports memory cap support as false on macOS.
+- The report gives the reason.
+- CPU limits and watch mode still work on macOS.
+- Linux memory caps still work.
 - sysgov now sets the macOS memory cap with a direct system call.
 - The old Python call refused each pair on macOS.
 - The direct call reaches the system.

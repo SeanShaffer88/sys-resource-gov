@@ -7,7 +7,7 @@ import time
 import pytest
 
 from sysgov.cpu import cpu_count, sample_group_cpu_seconds
-from sysgov.runner import run_governed, watch_pid
+from sysgov.runner import GovernorError, run_governed, watch_pid
 
 # Portable command paths: true/false live in /usr/bin on macOS and in
 # /bin or /usr/bin on Linux, so resolve them instead of hard-coding.
@@ -66,14 +66,28 @@ def test_no_cpu_limit_runs_at_full_speed():
     assert wall < 2.0
 
 
-def test_memory_limit_kills_hungry_child():
+def test_memory_limit_kills_hungry_child(memory_mode):
     hog = "x = bytearray(256 * 1024 * 1024)\nprint(len(x))\n"
+    if memory_mode(64 * 1024**2) == "unsupported":
+        # macOS: the run fails before launch with the clear
+        # unsupported error. The workload never runs.
+        with pytest.raises(GovernorError) as excinfo:
+            run_governed([sys.executable, "-c", hog], mem_bytes=64 * 1024**2)
+        assert "macOS" in str(excinfo.value)
+        assert "not supported" in str(excinfo.value)
+        return
     rc = run_governed([sys.executable, "-c", hog], mem_bytes=64 * 1024**2)
     assert rc != 0
 
 
-def test_memory_limit_allows_small_child():
+def test_memory_limit_allows_small_child(memory_mode):
     ok = "x = bytearray(8 * 1024 * 1024)\nprint(len(x))\n"
+    if memory_mode(512 * 1024**2) == "unsupported":
+        with pytest.raises(GovernorError) as excinfo:
+            run_governed([sys.executable, "-c", ok], mem_bytes=512 * 1024**2)
+        assert "macOS" in str(excinfo.value)
+        assert "not supported" in str(excinfo.value)
+        return
     rc = run_governed([sys.executable, "-c", ok], mem_bytes=512 * 1024**2)
     assert rc == 0
 

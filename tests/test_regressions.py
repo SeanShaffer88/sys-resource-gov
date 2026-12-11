@@ -130,18 +130,29 @@ def test_cli_unsupported_platform_has_no_traceback(monkeypatch, capsys):
     assert "Linux and macOS" in err
 
 
-def test_capabilities_describe_real_limit_kinds():
+def test_capabilities_describe_real_limit_kinds(memory_mode):
     caps = capabilities()
     assert caps["cpu"]["kind"] == "average_throttle"
     assert caps["cpu"]["hard_cap"] is False
-    # The memory kind is platform truth: address space on Linux, data
-    # segment on macOS. Both are per-process, never RAM, never shared.
+    # The memory record is platform truth. Linux caps address space.
+    # macOS (round 6) reports the measured outcome: a candidate that
+    # applies and holds, or support false with the reason.
     if sys.platform == "darwin":
-        assert caps["memory"]["kind"] == "per_process_data_segment"
-        assert caps["memory"]["resource"] == "RLIMIT_DATA"
+        if memory_mode(512 * 1024**2) == "unsupported":
+            assert caps["memory"]["supported"] is False
+            assert caps["memory"]["kind"] == "unsupported"
+            assert "EINVAL" in caps["memory"]["reason"]
+        else:
+            assert caps["memory"]["supported"] is True
+            assert caps["memory"]["resource"] in (
+                "RLIMIT_DATA",
+                "RLIMIT_RSS",
+                "RLIMIT_AS",
+            )
     else:
         assert caps["memory"]["kind"] == "per_process_virtual_address_space"
         assert caps["memory"]["resource"] == "RLIMIT_AS"
+        assert caps["memory"]["supported"] is True
     assert caps["memory"]["physical_ram"] is False
     assert caps["memory"]["combined_child_budget"] is False
 
@@ -155,12 +166,23 @@ def test_info_json_is_parseable(capsys):
     assert data["cpus"] >= 1
 
 
-def test_run_json_keeps_child_output_off_stdout(capfd):
+def test_run_json_keeps_child_output_off_stdout(capfd, memory_mode):
     rc = cli.main(["run", "--json", "--cpu", "50", "--mem", "512M", "--",
                    sys.executable, "-c", "print('child-marker')"])
-    assert rc == 0
     captured = capfd.readouterr()
     data = json.loads(captured.out)
+    if memory_mode(512 * 1024**2) == "unsupported":
+        # macOS: the run fails before launch. The JSON record is
+        # still clean on stdout, the error names the unsupported
+        # outcome, and the child never ran at all.
+        assert rc == 126
+        assert data["status"] == "governor_failed"
+        assert "macOS" in data["error"]
+        assert "not supported" in data["error"]
+        assert data["memory"]["supported"] is False
+        assert "child-marker" not in captured.err
+        return
+    assert rc == 0
     assert data["status"] == "completed"
     assert data["exit_code"] == 0
     assert data["cpu"]["kind"] == "average_throttle"
@@ -179,11 +201,15 @@ def test_run_json_preserves_exit_code_and_argv_boundaries(capfd):
     assert data["command"][-2:] == ["a b", "c"]
 
 
-def test_info_human_states_limit_kinds(capsys):
+def test_info_human_states_limit_kinds(capsys, memory_mode):
     assert cli.main(["info"]) == 0
     out = capsys.readouterr().out
     assert "average throttle" in out
-    assert "not physical RAM" in out
+    if sys.platform == "darwin" and memory_mode(512 * 1024**2) == "unsupported":
+        assert "memory limit: not supported on macOS" in out
+        assert "EINVAL" in out
+    else:
+        assert "not physical RAM" in out
 
 
 # --- process identity -------------------------------------------------------
@@ -324,17 +350,31 @@ def test_sample_ps_sums_only_the_target_group(monkeypatch):
 
 
 def test_memory_platform_selection():
+    # Round 6: Darwin has an ordered candidate list. No single
+    # candidate is required; the set is. Linux keeps one required
+    # RLIMIT_AS. A static Darwin capability query reports the
+    # documented outcome: unsupported, with the reason.
     darwin = memory_limit_resources("darwin")
-    assert darwin[0][1] is True  # the first Darwin limit is required
+    assert len(darwin) >= 1
+    assert all(required is False for _constant, required in darwin)
     linux = memory_limit_resources("linux")
     assert len(linux) == 1 and linux[0][1] is True
-    assert memory_capability("darwin")["kind"] == "per_process_data_segment"
-    assert memory_capability("darwin")["resource"] == "RLIMIT_DATA"
+    darwin_cap = memory_capability("darwin")
+    assert darwin_cap["kind"] == "unsupported"
+    assert darwin_cap["supported"] is False
+    assert "EINVAL" in darwin_cap["reason"]
     assert memory_capability("linux")["kind"] == "per_process_virtual_address_space"
     assert memory_capability("linux")["resource"] == "RLIMIT_AS"
 
 
-def test_check_memory_limit_accepts_a_workable_cap():
+def test_check_memory_limit_accepts_a_workable_cap(memory_mode):
+    if memory_mode(512 * 1024**2) == "unsupported":
+        # macOS: the check reports the unsupported outcome in words.
+        problem = check_memory_limit(512 * 1024**2)
+        assert problem is not None
+        assert "macOS" in problem
+        assert "not supported" in problem
+        return
     assert check_memory_limit(512 * 1024**2) is None
 
 

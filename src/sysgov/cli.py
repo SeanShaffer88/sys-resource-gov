@@ -66,22 +66,31 @@ def _mem_record(
     if mem_bytes is None:
         return None
     cap = memory_capability()
-    effective = mem_bytes
+    effective: Optional[int] = mem_bytes
     resource = cap["resource"]
-    if applied:
-        if isinstance(applied.get("effective_bytes"), int):
-            effective = applied["effective_bytes"]
-        if applied.get("resource"):
-            resource = applied["resource"]
-    return {
+    record = {
         "requested_bytes": mem_bytes,
-        "effective_bytes": effective,
-        "effective_differs": effective != mem_bytes,
         "kind": cap["kind"],
         "resource": resource,
         "physical_ram": False,
         "combined_child_budget": False,
     }
+    if applied:
+        if isinstance(applied.get("effective_bytes"), int):
+            effective = applied["effective_bytes"]
+        if applied.get("resource"):
+            resource = applied["resource"]
+            record["resource"] = resource
+        record["supported"] = True
+    elif cap.get("supported") is False:
+        # No cap applied: the platform refuses every form. Report
+        # no effective cap, not the requested value dressed as one.
+        effective = None
+        record["supported"] = False
+        record["reason"] = cap.get("reason")
+    record["effective_bytes"] = effective
+    record["effective_differs"] = effective is not None and effective != mem_bytes
+    return record
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -110,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_size,
         default=None,
         metavar="SIZE",
-        help="per-process memory cap for the command, inherited by its children (e.g. 512M, 2G); virtual address space on Linux, data segment on macOS; not a physical RAM cap",
+        help="per-process memory cap for the command, inherited by its children (e.g. 512M, 2G); virtual address space on Linux; not supported on macOS, where the run fails before launch; not a physical RAM cap",
     )
     run.add_argument("--period", type=_positive_float, default=0.2, help="control period in seconds")
     run.add_argument("--tick", type=_positive_float, default=0.05, help="sampling tick in seconds")
@@ -174,11 +183,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"memory: {format_bytes(mem) if mem is not None else 'unknown'}")
         print("cpu limit: average throttle over each control period; not a hard cap")
         cap = caps["memory"]
-        label = (
-            "per-process data segment"
-            if cap["kind"] == "per_process_data_segment"
-            else "per-process virtual address space"
-        )
+        if cap.get("supported") is False:
+            print("memory limit: not supported on macOS")
+            print(f"reason: {cap.get('reason')}")
+            return 0
+        label = {
+            "per_process_data_segment": "per-process data segment",
+            "per_process_resident_set": "per-process resident set",
+        }.get(cap["kind"], "per-process virtual address space")
         print(
             f"memory limit: {label} ({cap['resource']}); "
             "not physical RAM; not one combined budget for all children"

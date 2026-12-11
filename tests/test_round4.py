@@ -119,10 +119,14 @@ def test_wrapper_messages_empty():
 # --- Apply behavior on this host ---------------------------------------------
 
 def test_apply_memory_limit_lists_every_attempt_when_all_fail(monkeypatch):
-    def boom(_constant, _values):
+    def boom(_constant, _soft, _hard):
         raise ValueError("current limit exceeds maximum limit")
 
-    monkeypatch.setattr(resource, "setrlimit", boom)
+    if sys.platform == "darwin":
+        # Darwin applies through the libc backend (round 5).
+        monkeypatch.setattr(memory, "_libc_setrlimit", boom)
+    else:
+        monkeypatch.setattr(memory, "_resource_setrlimit", boom)
     with pytest.raises(MemoryLimitApplyError) as excinfo:
         apply_memory_limit(CAP)
     text = str(excinfo.value)
@@ -131,7 +135,19 @@ def test_apply_memory_limit_lists_every_attempt_when_all_fail(monkeypatch):
     assert "soft=" in text
 
 
-def test_spawn_reports_the_applied_record():
+def test_spawn_reports_the_applied_record(memory_mode):
+    if memory_mode(512 * 1024**2) == "unsupported":
+        # macOS: the spawn raises the unsupported error first.
+        with pytest.raises(MemoryLimitApplyError) as excinfo:
+            spawn_with_memory_limit(
+                [sys.executable, "-c", "pass"],
+                512 * 1024**2,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        assert "macOS" in str(excinfo.value)
+        assert "not supported" in str(excinfo.value)
+        return
     proc = spawn_with_memory_limit(
         [sys.executable, "-c", "pass"],
         512 * 1024**2,
@@ -145,7 +161,14 @@ def test_spawn_reports_the_applied_record():
     assert applied["effective_bytes"] == 512 * 1024**2
 
 
-def test_run_governed_fills_the_applied_record():
+def test_run_governed_fills_the_applied_record(memory_mode):
+    if memory_mode(512 * 1024**2) == "unsupported":
+        # macOS: run_governed fails before launch. No record fills.
+        from sysgov.runner import GovernorError
+
+        with pytest.raises(GovernorError):
+            run_governed([sys.executable, "-c", "pass"], mem_bytes=512 * 1024**2)
+        return
     applied: dict = {}
     rc = run_governed(
         [sys.executable, "-c", "pass"],
@@ -157,11 +180,18 @@ def test_run_governed_fills_the_applied_record():
     assert applied["requested_bytes"] == 512 * 1024**2
 
 
-def test_run_json_reports_the_effective_cap(capfd):
+def test_run_json_reports_the_effective_cap(capfd, memory_mode):
     code = "x = bytearray(8 * 1024 * 1024)\nprint(len(x))\n"
     rc = main(["run", "--json", "--mem", "512M", "--", sys.executable, "-c", code])
-    assert rc == 0
     record = json.loads(capfd.readouterr().out)
+    if memory_mode(512 * 1024**2) == "unsupported":
+        # macOS: no effective cap exists. The record says so.
+        assert rc == 126
+        assert record["status"] == "governor_failed"
+        assert record["memory"]["supported"] is False
+        assert record["memory"]["effective_bytes"] is None
+        return
+    assert rc == 0
     assert record["status"] == "completed"
     assert record["memory"]["requested_bytes"] == 512 * 1024**2
     assert record["memory"]["effective_bytes"] == 512 * 1024**2
