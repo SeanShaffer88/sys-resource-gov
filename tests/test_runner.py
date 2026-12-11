@@ -37,15 +37,21 @@ def test_run_governed_signal_killed_child_maps_to_128_plus_signum():
 
 
 def test_cpu_limit_slows_busy_loop():
-    # fixed amount of CPU-bound work, not wall-clock-bound
-    burner = "x = 0\nfor i in range(4 * 10**6):\n    x += i\n"
+    # Fixed amount of CPU-bound work, not wall-clock-bound. The work
+    # is large and the governor period is long on purpose: on a loaded
+    # CI runner a small burner and a short period make the wall-time
+    # ratio swing with scheduler noise (a ratio of about 1.34 was seen
+    # on Ubuntu against the 1.4 bound, with the throttle itself
+    # working). A bigger sample of governed periods keeps the ratio
+    # stable without weakening the slowdown claim.
+    burner = "x = 0\nfor i in range(12 * 10**6):\n    x += i\n"
     if 0.10 * cpu_count() >= 1.0:
         pytest.skip("machine has too few cores for a meaningful throttle test")
     start = time.monotonic()
     assert run_governed([sys.executable, "-c", burner]) == 0
     unthrottled = time.monotonic() - start
     start = time.monotonic()
-    rc = run_governed([sys.executable, "-c", burner], cpu_percent=10.0, period=0.2, tick=0.05)
+    rc = run_governed([sys.executable, "-c", burner], cpu_percent=10.0, period=0.5, tick=0.05)
     throttled = time.monotonic() - start
     assert rc == 0
     assert throttled >= unthrottled * 1.4

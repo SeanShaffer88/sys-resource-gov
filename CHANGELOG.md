@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- sysgov now sets the memory cap in a small launcher process.
+- The launcher sets the cap before it starts the command.
+- A cap fault now shows the real error text.
+- The error no longer hides the fault.
+- macOS now keeps the system hard limit for the data segment.
+- The soft limit still sets the cap.
+- The cap still applies on macOS.
+- sysgov now treats the macOS start time as plain text.
+- A failed start-time read now reports a check failure.
+- The report no longer claims a false identity change.
+- A finished process now counts as finished on macOS.
+- Watch mode now signals only the group the target leads.
+- The CPU timing test now uses more work.
+- The test result is now stable on busy machines.
+
 - sysgov now samples CPU use on macOS.
 - The macOS sampler reads `ps` output.
 - The CPU limit now works on macOS.

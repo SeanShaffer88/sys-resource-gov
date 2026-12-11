@@ -10,7 +10,7 @@ import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from .cpu import cpu_count, govern, sample_group_cpu_seconds
-from .memory import check_memory_limit, memory_limit_preexec
+from .memory import MemoryLimitApplyError, check_memory_limit, spawn_with_memory_limit
 from .platform import ensure_supported
 
 
@@ -45,6 +45,23 @@ def _pid_alive(pid: int) -> bool:
             return state not in (b"Z", b"X", b"x")
         except (OSError, IndexError):
             return False
+    # No /proc (macOS): a zombie still answers kill(pid, 0), so the
+    # signal probe alone would call a dead process alive forever and
+    # the watch would never end. Ask ps for the process state and
+    # treat zombie/dead states as dead.
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "stat="],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError:
+        return False  # ps names no such process
+    except OSError:
+        out = ""  # ps itself is unavailable; fall back to the signal probe
+    if out:
+        return not out.startswith(("Z", "X"))
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -54,12 +71,32 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def normalize_start_token(text: Optional[str]) -> Optional[str]:
+    """Normalize one raw start-time token. Pure.
+
+    The Darwin token is the ``ps lstart`` string itself, compared by
+    equality as an opaque string. It is never parsed into a number:
+    a parsed value can collapse to 0 and then every recheck looks
+    like a different process. Whitespace runs are collapsed to one
+    space, because ``ps`` pads fields (a day of the month takes two
+    columns) and the padding must not change the token. Empty text
+    gives None, which means "no token", never a fake token.
+    """
+    if text is None:
+        return None
+    collapsed = " ".join(text.split())
+    return collapsed or None
+
+
 def process_start_token(pid: int) -> Optional[str]:
     """A start-time token for one PID, or None when the OS gives none.
 
     Linux reads the start time from ``/proc/<pid>/stat`` field 22.
-    macOS reads the start time from ``ps``. The token changes when a PID
-    is reused by a new process, so callers can detect PID reuse.
+    macOS reads the start time from ``ps`` and keeps it as a stable
+    opaque string (see :func:`normalize_start_token`). The token
+    changes when a PID is reused by a new process, so callers can
+    detect PID reuse. A read failure gives None: the caller must
+    treat that as "cannot verify", never as a token value.
     """
     if os.path.isdir("/proc"):
         try:
@@ -76,8 +113,8 @@ def process_start_token(pid: int) -> Optional[str]:
             capture_output=True,
             text=True,
             check=True,
-        ).stdout.strip()
-        return out or None
+        ).stdout
+        return normalize_start_token(out)
     except (OSError, subprocess.CalledProcessError):
         return None
 
@@ -96,17 +133,74 @@ def process_identity(pid: int) -> Tuple[int, Optional[str]]:
     return pgid, process_start_token(pid)
 
 
-def _identity_alive(pid: int, pgid: int, token: Optional[str]) -> bool:
+def _identity_status(pid: int, pgid: int, token: Optional[str]) -> str:
+    """Identity state for one watched PID. One of four values:
+
+    - ``alive``: the process lives, sits in the recorded group, and
+      its start token matches (or no token was ever available, so the
+      group check is all that can be made).
+    - ``gone``: the process has exited. This is the normal end.
+    - ``changed``: the process lives but its group or start token
+      differs. The PID was reused, or the process moved group.
+    - ``unverifiable``: the process lives in the recorded group, but
+      the start token cannot be read now. That is an honest "cannot
+      verify", not a change and not a match. It is never folded into
+      a fake token value.
+    """
     if not _pid_alive(pid):
-        return False
+        return "gone"
     try:
         if os.getpgid(pid) != pgid:
-            return False
+            return "changed"
+    except ProcessLookupError:
+        return "gone"
+    except PermissionError:
+        return "unverifiable"
+    if token is None:
+        return "alive"
+    current = process_start_token(pid)
+    if current is None:
+        # The token read can fail because the process just exited.
+        # That is an exit, not a verification failure.
+        return "unverifiable" if _pid_alive(pid) else "gone"
+    return "alive" if current == token else "changed"
+
+
+def _identity_alive(pid: int, pgid: int, token: Optional[str]) -> bool:
+    return _identity_status(pid, pgid, token) == "alive"
+
+
+def _signal_group_guarded(pid: int, pgid: int, sig: int) -> None:
+    """Signal the watched group only while the target leads it.
+
+    Watch mode must never signal a group the target does not lead:
+    that group can hold other people's processes. While the target
+    lives in the group, the group is signalled as usual. When the
+    target is gone, only SIGCONT is still attempted, and only when
+    the group itself still exists and answers a probe: a leftover
+    member must not stay suspended, but a foreign or vanished group
+    is left alone. The guarded path keeps signal faults out of the
+    identity check: a group that cannot be signalled no longer
+    prints EPERM warnings into the watch loop.
+    """
+    try:
+        current_pgid = os.getpgid(pid)
+    except ProcessLookupError:
+        current_pgid = None
+    except PermissionError:
+        return  # cannot inspect the target; do not signal blind
+    if current_pgid is not None:
+        if current_pgid != pgid:
+            return  # the target no longer leads the recorded group
+        _killpg(pgid, sig)
+        return
+    if sig != signal.SIGCONT:
+        return  # never stop a leaderless group
+    try:
+        os.killpg(pgid, 0)
     except (ProcessLookupError, PermissionError):
-        return False
-    if token is not None and process_start_token(pid) != token:
-        return False
-    return True
+        return  # group is gone, or it is not ours to signal
+    _resume_group(pgid)
 
 
 def validate_limits(
@@ -141,12 +235,22 @@ def _govern_group(
     is_alive: Callable[[], bool],
     stop_evt: threading.Event,
     errors: List[BaseException],
+    *,
+    stop_fn: Optional[Callable[[], None]] = None,
+    resume_fn: Optional[Callable[[], None]] = None,
 ) -> None:
     """Governor thread body. A sampling failure is a hard failure.
 
     The error is stored in ``errors``. The owner thread then stops the
     workload and reports the failure. It never runs on unlimited.
+    ``stop_fn``/``resume_fn`` override the signal path; watch mode
+    passes group-guarded versions so it never signals a group its
+    target does not lead.
     """
+    if stop_fn is None:
+        stop_fn = lambda: _killpg(pgid, signal.SIGSTOP)  # noqa: E731
+    if resume_fn is None:
+        resume_fn = lambda: _resume_group(pgid)  # noqa: E731
 
     def sample() -> float:
         value = sample_group_cpu_seconds(pgid)
@@ -164,8 +268,8 @@ def _govern_group(
             period=period,
             tick=tick,
             is_alive=lambda: is_alive() and not stop_evt.is_set(),
-            stop=lambda: _killpg(pgid, signal.SIGSTOP),
-            resume=lambda: _killpg(pgid, signal.SIGCONT),
+            stop=stop_fn,
+            resume=resume_fn,
             sample=sample,
             sleep=time.sleep,
             clock=time.monotonic,
@@ -173,7 +277,7 @@ def _govern_group(
     except BaseException as exc:  # stored for the owner thread
         errors.append(exc)
     finally:
-        _resume_group(pgid)
+        resume_fn()
 
 
 def _stop_workload(proc: "subprocess.Popen[bytes]", pgid: int) -> None:
@@ -221,20 +325,31 @@ def run_governed(
     validate_limits(cpu_percent, mem_bytes, period, tick)
     if mem_bytes is not None:
         # A limit that the platform rejects must fail here, with a
-        # clear error, before the workload starts. A failure inside
+        # clear error, before the workload starts. The probe and the
+        # launch both go through the exec wrapper, so the error text
+        # carries the real child-side fault. A failure inside
         # preexec_fn alone would surface only as a vague subprocess
         # message, and the workload must never run unlimited instead.
         problem = check_memory_limit(mem_bytes)
         if problem is not None:
             raise GovernorError(problem)
-    preexec = memory_limit_preexec(mem_bytes) if mem_bytes is not None else None
-    proc = subprocess.Popen(
-        list(command),
-        preexec_fn=preexec,
-        start_new_session=True,
-        stdout=child_stdout,  # type: ignore[arg-type]
-        stderr=child_stderr,  # type: ignore[arg-type]
-    )
+        try:
+            proc = spawn_with_memory_limit(
+                list(command),
+                mem_bytes,
+                start_new_session=True,
+                stdout=child_stdout,
+                stderr=child_stderr,
+            )
+        except MemoryLimitApplyError as exc:
+            raise GovernorError(str(exc)) from exc
+    else:
+        proc = subprocess.Popen(
+            list(command),
+            start_new_session=True,
+            stdout=child_stdout,  # type: ignore[arg-type]
+            stderr=child_stderr,  # type: ignore[arg-type]
+        )
     pgid = proc.pid
 
     stop_evt = threading.Event()
@@ -312,12 +427,18 @@ def watch_pid(
         raise ValueError("refusing to throttle the current process")
 
     identity_lost = threading.Event()
+    identity_unverifiable = threading.Event()
 
     def is_alive() -> bool:
-        alive = _identity_alive(pid, pgid, token)
-        if not alive and _pid_alive(pid):
+        status = _identity_status(pid, pgid, token)
+        if status == "changed":
             identity_lost.set()
-        return alive
+        elif status == "unverifiable":
+            identity_unverifiable.set()
+        return status == "alive"
+
+    def resume_watch_group() -> None:
+        _signal_group_guarded(pid, pgid, signal.SIGCONT)
 
     try:
         if cpu_percent < 100.0:
@@ -326,6 +447,10 @@ def watch_pid(
             gov_thread = threading.Thread(
                 target=_govern_group,
                 args=(pgid, cpu_percent, period, tick, is_alive, stop_evt, gov_errors),
+                kwargs={
+                    "stop_fn": lambda: _signal_group_guarded(pid, pgid, signal.SIGSTOP),
+                    "resume_fn": resume_watch_group,
+                },
                 daemon=True,
             )
             gov_thread.start()
@@ -335,20 +460,26 @@ def watch_pid(
             finally:
                 stop_evt.set()
                 gov_thread.join(timeout=2.0)
-                _resume_group(pgid)
+                resume_watch_group()
             if gov_errors:
                 raise GovernorError(str(gov_errors[0])) from gov_errors[0]
         else:
             while is_alive():
                 time.sleep(0.05)
     except KeyboardInterrupt:
-        _resume_group(pgid)
+        resume_watch_group()
         raise
     finally:
-        _resume_group(pgid)
+        resume_watch_group()
     if identity_lost.is_set():
         raise GovernorError(
             f"process {pid} identity changed while watching; "
             "watching stopped and the original group was resumed"
+        )
+    if identity_unverifiable.is_set():
+        raise GovernorError(
+            f"process {pid} identity could not be verified while watching; "
+            "the start-time token could not be read, so watching stopped "
+            "and the original group was resumed"
         )
     return 0
