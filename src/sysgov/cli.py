@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import sys
 from typing import List, Optional
 
 from .cpu import cpu_count
 from .memory import total_memory_bytes
-from .runner import run_governed, watch_pid
+from .platform import UnsupportedPlatformError, capabilities, ensure_supported
+from .runner import GovernorError, run_governed, watch_pid
 from .units import format_bytes, parse_percent, parse_size
 
 
@@ -29,17 +32,54 @@ def _positive_float(text: str) -> float:
         value = float(text)
     except ValueError:
         raise argparse.ArgumentTypeError(f"invalid number: {text!r}") from None
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"must be finite: {text!r}")
     if value <= 0:
         raise argparse.ArgumentTypeError(f"must be positive: {text!r}")
     return value
+
+
+def _pid(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid pid: {text!r}") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"pid must be positive: {text!r}")
+    return value
+
+
+def _cpu_record(percent: Optional[float]) -> Optional[dict]:
+    if percent is None:
+        return None
+    return {
+        "requested_percent": percent,
+        "effective_percent": percent,
+        "kind": "average_throttle",
+        "hard_cap": False,
+    }
+
+
+def _mem_record(mem_bytes: Optional[int]) -> Optional[dict]:
+    if mem_bytes is None:
+        return None
+    return {
+        "requested_bytes": mem_bytes,
+        "effective_bytes": mem_bytes,
+        "kind": "per_process_virtual_address_space",
+        "resource": "RLIMIT_AS",
+        "physical_ram": False,
+        "combined_child_budget": False,
+    }
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sysgov",
         description=(
-            "System Resource Governor: throttle CPU usage and memory allocation "
-            "during local builds or heavy testing runs."
+            "System Resource Governor: throttle average CPU use and cap "
+            "per-process virtual address space during local builds or heavy "
+            "test runs. Linux and macOS only."
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -50,38 +90,89 @@ def build_parser() -> argparse.ArgumentParser:
         type=_percent,
         default=None,
         metavar="PCT",
-        help="max CPU as a percentage of total machine capacity (0-100, e.g. 40)",
+        help="average CPU cap as a percentage of total machine capacity (0-100, e.g. 40); an average throttle, not a hard cap",
     )
     run.add_argument(
         "--mem",
         type=_size,
         default=None,
         metavar="SIZE",
-        help="max address space for the command and its children (e.g. 512M, 2G)",
+        help="per-process virtual address-space cap for the command, inherited by its children (e.g. 512M, 2G); not a physical RAM cap",
     )
     run.add_argument("--period", type=_positive_float, default=0.2, help="control period in seconds")
     run.add_argument("--tick", type=_positive_float, default=0.05, help="sampling tick in seconds")
+    run.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON outcome record on stdout; the command's own output goes to stderr",
+    )
     run.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run (after --)")
 
     watch = sub.add_parser("watch", help="throttle an already-running process until it exits")
-    watch.add_argument("--pid", type=int, required=True, help="process id to govern")
+    watch.add_argument("--pid", type=_pid, required=True, help="process id to govern")
     watch.add_argument(
         "--cpu",
         type=_percent,
         default=None,
         metavar="PCT",
-        help="max CPU as a percentage of total machine capacity (0-100); defaults to 100 (no throttling)",
+        help="average CPU cap as a percentage of total machine capacity (0-100); defaults to 100 (no throttling)",
     )
     watch.add_argument("--period", type=_positive_float, default=0.2, help="control period in seconds")
     watch.add_argument("--tick", type=_positive_float, default=0.05, help="sampling tick in seconds")
+    watch.add_argument(
+        "--json",
+        action="store_true",
+        help="print one JSON outcome record on stdout when watching ends",
+    )
 
-    sub.add_parser("info", help="show detected CPU and memory capacity")
+    info = sub.add_parser("info", help="show detected CPU and memory capacity")
+    info.add_argument("--json", action="store_true", help="print capabilities and capacity as JSON")
     return parser
+
+
+def _emit_json(record: dict) -> None:
+    print(json.dumps(record, sort_keys=True))
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "info":
+        caps = capabilities()
+        if args.json:
+            mem = total_memory_bytes() if caps["supported"] else None
+            _emit_json(
+                {
+                    "capabilities": caps,
+                    "cpus": cpu_count() if caps["supported"] else None,
+                    "memory_bytes": mem,
+                }
+            )
+            return 0
+        try:
+            ensure_supported()
+        except UnsupportedPlatformError as exc:
+            print(f"sysgov: {exc}", file=sys.stderr)
+            return 2
+        mem = total_memory_bytes()
+        print(f"platform: {caps['platform']}")
+        print(f"cpus: {cpu_count()}")
+        print(f"memory: {format_bytes(mem) if mem is not None else 'unknown'}")
+        print("cpu limit: average throttle over each control period; not a hard cap")
+        print(
+            "memory limit: per-process virtual address space (RLIMIT_AS); "
+            "not physical RAM; not one combined budget for all children"
+        )
+        return 0
+
+    try:
+        ensure_supported()
+    except UnsupportedPlatformError as exc:
+        if getattr(args, "json", False):
+            _emit_json({"status": "unsupported_platform", "error": str(exc)})
+        print(f"sysgov: {exc}", file=sys.stderr)
+        return 2
 
     if args.command == "run":
         if args.tick > args.period:
@@ -92,37 +183,78 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not cmd:
             parser.error("run requires a command, e.g. sysgov run --cpu 40 -- make test")
         try:
-            return run_governed(
+            rc = run_governed(
                 cmd,
                 cpu_percent=args.cpu,
                 mem_bytes=args.mem,
                 period=args.period,
                 tick=args.tick,
+                child_stdout=sys.stderr if args.json else None,
+                child_stderr=sys.stderr if args.json else None,
             )
+        except GovernorError as exc:
+            if args.json:
+                _emit_json(
+                    {
+                        "command": cmd,
+                        "status": "governor_failed",
+                        "error": str(exc),
+                        "cpu": _cpu_record(args.cpu),
+                        "memory": _mem_record(args.mem),
+                    }
+                )
+            print(f"sysgov: {exc}", file=sys.stderr)
+            return 126
+        except KeyboardInterrupt:
+            return 130
         except FileNotFoundError as exc:
+            if args.json:
+                _emit_json({"command": cmd, "status": "launch_failed", "error": str(exc)})
             print(f"sysgov: {exc}", file=sys.stderr)
             return 127
         except PermissionError as exc:
+            if args.json:
+                _emit_json({"command": cmd, "status": "launch_failed", "error": str(exc)})
             print(f"sysgov: {exc}", file=sys.stderr)
             return 126
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            if args.json:
+                _emit_json({"command": cmd, "status": "launch_failed", "error": str(exc)})
             print(f"sysgov: {exc}", file=sys.stderr)
             return 126
+        if args.json:
+            _emit_json(
+                {
+                    "command": cmd,
+                    "status": "completed",
+                    "exit_code": rc,
+                    "cpu": _cpu_record(args.cpu),
+                    "memory": _mem_record(args.mem),
+                }
+            )
+        return rc
 
     if args.command == "watch":
         if args.tick > args.period:
             parser.error("--tick must not exceed --period")
+        percent = args.cpu if args.cpu is not None else 100.0
         try:
-            return watch_pid(args.pid, cpu_percent=args.cpu if args.cpu is not None else 100.0, period=args.period, tick=args.tick)
+            rc = watch_pid(args.pid, cpu_percent=percent, period=args.period, tick=args.tick)
+        except GovernorError as exc:
+            if args.json:
+                _emit_json({"pid": args.pid, "status": "governor_failed", "error": str(exc), "cpu": _cpu_record(percent)})
+            print(f"sysgov: {exc}", file=sys.stderr)
+            return 126
+        except KeyboardInterrupt:
+            return 130
         except ValueError as exc:
+            if args.json:
+                _emit_json({"pid": args.pid, "status": "error", "error": str(exc)})
             print(f"sysgov: {exc}", file=sys.stderr)
             return 2
-
-    if args.command == "info":
-        mem = total_memory_bytes()
-        print(f"cpus: {cpu_count()}")
-        print(f"memory: {format_bytes(mem) if mem is not None else 'unknown'}")
-        return 0
+        if args.json:
+            _emit_json({"pid": args.pid, "status": "exited", "exit_code": rc, "cpu": _cpu_record(percent)})
+        return rc
 
     parser.error(f"unknown command: {args.command}")
     return 2

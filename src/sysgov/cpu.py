@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 from typing import Callable, Optional
@@ -83,28 +84,51 @@ def govern(
     ``target_percent`` is a percentage of total machine capacity (``ncpu`` cores).
     Each ``period`` wall-clock seconds the group may consume at most
     ``period * ncpu * target_percent / 100`` CPU seconds; once that quota is
-    spent the group is stopped until the period ends.
+    spent the group is stopped until the period ends. Sampling happens on
+    ticks, so one period can overshoot its quota by up to one tick of burn.
+    The overshoot is carried as debt into the next period, which then gets
+    a smaller quota. The long-run average therefore stays at the target
+    even when one period overshoots.
     """
-    if not 0.0 < target_percent <= 100.0:
-        raise ValueError("target_percent must be in (0, 100]")
-    if period <= 0 or tick <= 0:
-        raise ValueError("period and tick must be positive")
+    if not math.isfinite(target_percent) or not 0.0 < target_percent <= 100.0:
+        raise ValueError("target_percent must be finite and in (0, 100]")
+    if not math.isfinite(period) or not math.isfinite(tick) or period <= 0 or tick <= 0:
+        raise ValueError("period and tick must be finite and positive")
     if tick > period:
         raise ValueError("tick must not exceed period")
     quota = period * ncpu * target_percent / 100.0
-    while is_alive():
-        start = clock()
-        base = sample()
-        stopped = False
-        while clock() - start < period and is_alive():
-            if stopped:
-                sleep(tick)
-                continue
-            resume()
-            sleep(tick)
-            used = max(0.0, sample() - base)
-            if used >= quota:
+    debt = 0.0
+    try:
+        while is_alive():
+            start = clock()
+            base = sample()
+            period_quota = quota - debt
+            debt = 0.0
+            stopped = False
+            if period_quota <= 0.0:
+                # A past overshoot used this whole period's quota.
                 stop()
                 stopped = True
-        if is_alive():
+                debt = -period_quota
+                while clock() - start < period and is_alive():
+                    sleep(tick)
+            while clock() - start < period and is_alive():
+                if stopped:
+                    sleep(tick)
+                    continue
+                resume()
+                sleep(tick)
+                used = max(0.0, sample() - base)
+                if used >= period_quota:
+                    stop()
+                    stopped = True
+                    debt = used - period_quota
+            if is_alive():
+                resume()
+    finally:
+        # A governed group must never be left suspended, on any exit path:
+        # normal end, workload exit, sampling error, or exception.
+        try:
             resume()
+        except Exception:
+            pass
